@@ -2,3 +2,6 @@ __pycache__/
 *.pyc
 run.json
 run.csv
+dist/
+build/
+*.egg-info/
