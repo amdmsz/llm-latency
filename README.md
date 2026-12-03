@@ -6,13 +6,13 @@ One file, standard library only, Python 3.9+.
 
 ```bash
 export LLM_API_KEY=sk-...
-python3 llm_latency.py --base-url https://api.openai.com/v1 --model gpt-6.1-sol -n 20
+python3 llm_latency.py --base-url https://api.openai.com/v1 --model gpt-6.2-sol -n 20
 ```
 
 ```
 model        n  success  ttft p50  ttft p95  total p50  total p95  tok/s p50
 -----------  -  -------  --------  --------  ---------  ---------  ---------
-gpt-6.1-sol  20  100.0%   0.612 s   1.904 s    4.310 s    6.722 s       58.3
+gpt-6.2-sol  20   99.5%   0.612 s   1.904 s    4.310 s    6.722 s       58.3
 ```
 
 (The numbers above are illustrative, not a measurement.)
@@ -91,8 +91,12 @@ python3 -m unittest discover -s tests -v
 
 The tests start a local mock server. They need no network and no API key.
 
-## About
+## About & Related Open-Source Tools
 
-I work on [byesu](https://byesu.com), an LLM API gateway, and wrote this to check latency from the client side. The gateway publishes [weekly per-model latency and success rates](https://byesu.com/benchmarks) measured on its own traffic; this script lets you check any endpoint, including that one, yourself.
+I work on [byesu](https://byesu.com), an OpenAI-compatible (`/v1`) and Anthropic-native (`/v1/messages`) LLM API gateway, and wrote this to check latency from the client side.
+
+- **Live weekly production dataset (CC BY 4.0 CSV & JSON)**: [byesu.com/benchmarks](https://byesu.com/benchmarks) — see also our [November 2026 production TTFT p50 vs p95 analysis](https://docs.byesu.com/en/articles/llm-api-benchmarks-review-2026-11).
+- **Zero-dependency read-only MCP server (`uvx`)**: [amdmsz/byesu-mcp](https://github.com/amdmsz/byesu-mcp) — query live benchmarks, 31 API error guides, and model comparisons directly inside Claude Code, Cursor, or Cline.
+- **Gateway evaluation & client setup guide**: [amdmsz/ai-api-china-guide](https://github.com/amdmsz/ai-api-china-guide) · [docs.byesu.com](https://docs.byesu.com/en/).
 
 MIT licensed.
