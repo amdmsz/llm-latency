@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "llm-latency"
+version = "0.2.0"
+description = "Zero-dependency CLI to measure streaming LLM API TTFT p50/p95, total latency, tok/s, and success rate on OpenAI-compatible and Anthropic Messages endpoints."
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.9"
+authors = [{name = "amdmsz"}]
+keywords = ["llm", "latency", "ttft", "benchmark", "openai", "anthropic", "streaming"]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/amdmsz/llm-latency"
+Documentation = "https://docs.byesu.com/en/articles/measure-llm-api-latency"
+Benchmarks = "https://byesu.com/benchmarks"
+Repository = "https://github.com/amdmsz/llm-latency"
+
+[project.scripts]
+llm-latency = "llm_latency:main"
+
+[tool.setuptools]
+py-modules = ["llm_latency"]

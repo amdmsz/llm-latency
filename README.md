@@ -2,10 +2,17 @@
 
 Measure time to first token, total latency, output speed and success rate of any OpenAI-compatible or Anthropic-native streaming endpoint, from where your code actually runs.
 
-One file, standard library only, Python 3.9+.
+One file, standard library only, Python 3.9+. Run directly or zero-clone via `uvx`:
 
 ```bash
 export LLM_API_KEY=sk-...
+uvx --from git+https://github.com/amdmsz/llm-latency llm-latency \
+  --base-url https://api.openai.com/v1 --model gpt-6.2-sol -n 20
+```
+
+Or run the single file directly with `python3`:
+
+```bash
 python3 llm_latency.py --base-url https://api.openai.com/v1 --model gpt-6.2-sol -n 20
 ```
 
@@ -95,8 +102,8 @@ The tests start a local mock server. They need no network and no API key.
 
 I work on [byesu](https://byesu.com), an OpenAI-compatible (`/v1`) and Anthropic-native (`/v1/messages`) LLM API gateway, and wrote this to check latency from the client side.
 
-- **Live weekly production dataset (CC BY 4.0 CSV & JSON)**: [byesu.com/benchmarks](https://byesu.com/benchmarks) — see also our [November 2026 production TTFT p50 vs p95 analysis](https://docs.byesu.com/en/articles/llm-api-benchmarks-review-2026-11).
-- **Zero-dependency read-only MCP server (`uvx`)**: [amdmsz/byesu-mcp](https://github.com/amdmsz/byesu-mcp) — query live benchmarks, 31 API error guides, and model comparisons directly inside Claude Code, Cursor, or Cline.
+- **Live weekly production dataset (CC BY 4.0 CSV & JSON)**: [byesu.com/benchmarks](https://byesu.com/benchmarks) — see our [December 2026 46-model production latency & tail-convergence report](https://docs.byesu.com/en/articles/llm-api-latency-uptime-december-2026) and [November 2026 TTFT p50 vs p95 analysis](https://docs.byesu.com/en/articles/llm-api-benchmarks-review-2026-11).
+- **Zero-dependency read-only MCP server (`uvx`)**: [amdmsz/byesu-mcp](https://github.com/amdmsz/byesu-mcp) — query live benchmarks, 34 API error guides, and model comparisons directly inside Claude Code, Cursor, or Cline.
 - **Gateway evaluation & client setup guide**: [amdmsz/ai-api-china-guide](https://github.com/amdmsz/ai-api-china-guide) · [docs.byesu.com](https://docs.byesu.com/en/).
 
 MIT licensed.
