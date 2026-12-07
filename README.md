@@ -98,12 +98,40 @@ python3 -m unittest discover -s tests -v
 
 The tests start a local mock server. They need no network and no API key.
 
-## About & Related Open-Source Tools
+## Methodology, Gateway Protocol Overhead & Verification Tools
 
-I work on [byesu](https://byesu.com), an OpenAI-compatible (`/v1`) and Anthropic-native (`/v1/messages`) LLM API gateway, and wrote this to check latency from the client side.
+I work on [byesu](https://byesu.com), an OpenAI-compatible (`/v1`, `/v1/responses`) and Anthropic-native (`/v1/messages`) LLM API gateway, and wrote `llm-latency` to measure end-to-end streaming latency from the caller's own network rather than synthetic status-page pings.
 
-- **Live weekly production dataset (CC BY 4.0 CSV & JSON)**: [byesu.com/benchmarks](https://byesu.com/benchmarks) — see our [December 2026 46-model production latency & tail-convergence report](https://docs.byesu.com/en/articles/llm-api-latency-uptime-december-2026) and [November 2026 TTFT p50 vs p95 analysis](https://docs.byesu.com/en/articles/llm-api-benchmarks-review-2026-11).
-- **Zero-dependency read-only MCP server (`uvx`)**: [amdmsz/byesu-mcp](https://github.com/amdmsz/byesu-mcp) — query live benchmarks, 34 API error guides, and model comparisons directly inside Claude Code, Cursor, or Cline.
-- **Gateway evaluation & client setup guide**: [amdmsz/ai-api-china-guide](https://github.com/amdmsz/ai-api-china-guide) · [docs.byesu.com](https://docs.byesu.com/en/).
+### 1. Why `TTFT p95` and Tail Ratio (`p95/p50`) Matter More Than Medians
+
+In our [December 2026 46-Model Production Latency & Tail-Convergence Report](https://docs.byesu.com/en/articles/llm-api-latency-uptime-december-2026) (`2026-11-23` production window), median TTFT (`p50`) routinely hid severe reasoning and queue tails that break hardcoded `30s` HTTP read timeouts:
+
+| Model | Success Rate | TTFT `p50` | TTFT `p95` | Tail Ratio (`p95/p50`) | Output `tok/s` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `claude-sonnet-5-5` | 99.97% | 1.90s | 4.97s | **2.6x** | 132.4 |
+| `claude-opus-5-5` | 99.99% | 1.93s | 5.32s | **2.8x** | 139.9 |
+| `gpt-6.1-sol` | 99.73% | 3.58s | 14.21s | **4.0x** | 54.6 |
+| `deepseek-v4-pro` | 99.90% | 3.16s | 14.50s | **4.6x** | 86.6 |
+| `gpt-6.2-sol` | 97.64% | 6.32s | 34.56s | **5.5x** | 46.6 |
+| `gemini-4-argon` | 87.61% | 11.06s | 86.59s | **7.8x** | 74.4 |
+| `grok-4.7` | 95.08% | 3.18s | 113.29s | **35.6x** | 54.0 |
+
+### 2. Gateway Protocol Overhead & 5-Probe Fidelity Auditing
+
+Native pass-through gateways forward upstream SSE frames (`POST /v1/messages` and `POST /v1/responses`) incrementally across distinct arrival windows while preserving cryptographic `thinking.signature` blocks, `strict: true` tool-call schemas, and `cache_read_input_tokens` / `cached_tokens` counters. Buffered translation proxies often hold the response until completion (`ttft ≈ total`) or strip cache breakpoints.
+
+To test TTFT chunk cadence, thinking blocks, strict tool calling, and `cache_read_input_tokens` (`>=2,048`-token prefix) together on any OpenAI- or Anthropic-compatible gateway, use the zero-key **[Browser 5-Probe API Gateway Verifier](https://docs.byesu.com/en/tools/api-verifier)** (generates local Python 3 or `curl` probe suites; your API key never leaves your shell).
+
+### 3. Live Machine-Readable Feeds (CC BY 4.0) & Official MCP Server
+
+- **Weekly production telemetry feeds (CC BY 4.0)**:
+  - Latest JSON snapshot: <https://byesu.com/benchmarks/latest.json> (interactive view: [byesu.com/benchmarks](https://byesu.com/benchmarks))
+  - Historical CSV series: <https://byesu.com/benchmarks/llm-api-latency.csv>
+  - Verified 2026–2027 model shutdown & silent-reroute feed: <https://docs.byesu.com/api/deprecations-2026.json>
+- **Official MCP Registry server — `io.github.amdmsz/byesu-mcp` (`v0.2.4`)**: Zero-dependency Python stdlib MCP server ([amdmsz/byesu-mcp](https://github.com/amdmsz/byesu-mcp)) with **8 read-only tools** for live model latency & uptime (`get_llm_benchmarks`), model comparisons & routing selection (`compare_models`), deprecation scanning (`audit_model_deprecations`), `validate_strict_json_schema`, `generate_verification_suite`, `lookup_api_error`, `get_client_setup`, and `get_gateway_overview`:
+  ```bash
+  claude mcp add byesu-docs -- uvx --from git+https://github.com/amdmsz/byesu-mcp byesu-mcp
+  ```
+- **Gateway architecture matrix & client setup guide**: [amdmsz/ai-api-china-guide](https://github.com/amdmsz/ai-api-china-guide) · [docs.byesu.com](https://docs.byesu.com/en/) · [Nov 2026 TTFT p50 vs p95 review](https://docs.byesu.com/en/articles/llm-api-benchmarks-review-2026-11).
 
 MIT licensed.
