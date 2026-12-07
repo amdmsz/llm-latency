@@ -127,7 +127,7 @@ To test TTFT chunk cadence, thinking blocks, strict tool calling, and `cache_rea
 - **Weekly production telemetry feeds (CC BY 4.0)**:
   - Latest JSON snapshot: <https://byesu.com/benchmarks/latest.json> (interactive view: [byesu.com/benchmarks](https://byesu.com/benchmarks))
   - Historical CSV series: <https://byesu.com/benchmarks/llm-api-latency.csv>
-  - Verified 2026–2027 model shutdown & silent-reroute feed: <https://docs.byesu.com/api/deprecations-2026.json>
+  - Verified 2026–2027 model shutdown & silent-reroute feed: <https://docs.byesu.com/data/deprecations-2026.json>
 - **Official MCP Registry server — `io.github.amdmsz/byesu-mcp` (`v0.2.4`)**: Zero-dependency Python stdlib MCP server ([amdmsz/byesu-mcp](https://github.com/amdmsz/byesu-mcp)) with **8 read-only tools** for live model latency & uptime (`get_llm_benchmarks`), model comparisons & routing selection (`compare_models`), deprecation scanning (`audit_model_deprecations`), `validate_strict_json_schema`, `generate_verification_suite`, `lookup_api_error`, `get_client_setup`, and `get_gateway_overview`:
   ```bash
   claude mcp add byesu-docs -- uvx --from git+https://github.com/amdmsz/byesu-mcp byesu-mcp
