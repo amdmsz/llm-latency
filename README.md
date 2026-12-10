@@ -120,7 +120,18 @@ In our [December 2026 46-Model Production Latency & Tail-Convergence Report](htt
 
 Native pass-through gateways forward upstream SSE frames (`POST /v1/messages` and `POST /v1/responses`) incrementally across distinct arrival windows while preserving cryptographic `thinking.signature` blocks, `strict: true` tool-call schemas, and `cache_read_input_tokens` / `cached_tokens` counters. Buffered translation proxies often hold the response until completion (`ttft ≈ total`) or strip cache breakpoints.
 
-To test TTFT chunk cadence, thinking blocks, strict tool calling, and `cache_read_input_tokens` (`>=2,048`-token prefix) together on any OpenAI- or Anthropic-compatible gateway, use the zero-key **[Browser 5-Probe API Gateway Verifier](https://docs.byesu.com/en/tools/api-verifier)** (generates local Python 3 or `curl` probe suites; your API key never leaves your shell).
+Companion zero-key browser & zero-install CLI verification tools:
+
+- **[Browser 5-Probe API Gateway Verifier](https://docs.byesu.com/en/tools/api-verifier)** — generates local Python 3 or `curl` probe suites testing SSE TTFT chunk cadence, `thinking.signature`, `strict: true` JSON schemas, and `>=2,048`-token `cache_read_input_tokens` (your API key never leaves your shell).
+- **[Prompt Cache Hit-Rate & Cost-Leak Analyzer](https://docs.byesu.com/en/tools/prompt-cache-analyzer)** — parses Claude `/v1/messages`, OpenAI, and DeepSeek `usage` logs locally in browser to diagnose `5m` TTL thrashing, stripped `cache_control` breakpoints, and missed `0.1x` cached reads.
+- **5-Step Dual-Protocol & Group Terminal Doctor** — checks `/api/status`, `/v1/models` group coverage, `/v1/chat/completions`, `/v1/responses`, and `/v1/messages` with TTFT timings:
+  ```bash
+  curl -fsSL https://docs.byesu.com/setup/test.sh | bash -s -- sk-YOUR_TOKEN
+  ```
+- **1-Line Repo Model Deprecation & Parameter-Trap Scanner** — stdlib-only Python 3.8+ audit across `.env*`, code, and YAML/JSON configs (pass `--strict` in GitHub Actions CI to fail builds on hard `404` shutdowns or silent reroutes):
+  ```bash
+  curl -fsSL https://docs.byesu.com/setup/check-deprecations.py | python3 - .
+  ```
 
 ### 3. Live Machine-Readable Feeds (CC BY 4.0) & Official MCP Server
 
@@ -128,7 +139,7 @@ To test TTFT chunk cadence, thinking blocks, strict tool calling, and `cache_rea
   - Latest JSON snapshot: <https://byesu.com/benchmarks/latest.json> (interactive view: [byesu.com/benchmarks](https://byesu.com/benchmarks))
   - Historical CSV series: <https://byesu.com/benchmarks/llm-api-latency.csv>
   - Verified 2026–2027 model shutdown & silent-reroute feed: <https://docs.byesu.com/data/deprecations-2026.json>
-- **Official MCP Registry server — `io.github.amdmsz/byesu-mcp` (`v0.2.4`)**: Zero-dependency Python stdlib MCP server ([amdmsz/byesu-mcp](https://github.com/amdmsz/byesu-mcp)) with **8 read-only tools** for live model latency & uptime (`get_llm_benchmarks`), model comparisons & routing selection (`compare_models`), deprecation scanning (`audit_model_deprecations`), `validate_strict_json_schema`, `generate_verification_suite`, `lookup_api_error`, `get_client_setup`, and `get_gateway_overview`:
+- **Official MCP Registry server — `io.github.amdmsz/byesu-mcp` (`v0.2.5`)**: Zero-dependency Python stdlib MCP server ([amdmsz/byesu-mcp](https://github.com/amdmsz/byesu-mcp)) with **9 read-only tools** for live model latency & uptime (`get_llm_benchmarks`), prompt-cache log diagnostics (`analyze_cache_trace`), model comparisons & routing selection (`compare_models`), deprecation scanning (`audit_model_deprecations`), `validate_strict_json_schema`, `generate_verification_suite`, `lookup_api_error`, `get_client_setup`, and `get_gateway_overview`:
   ```bash
   claude mcp add byesu-docs -- uvx --from git+https://github.com/amdmsz/byesu-mcp byesu-mcp
   ```
