@@ -1,6 +1,6 @@
-# llm-latency
+# llm-latency (`v0.3.0`)
 
-Measure time to first token, total latency, output speed and success rate of any OpenAI-compatible or Anthropic-native streaming endpoint, from where your code actually runs.
+Measure time to first token, total latency, output speed, SSE inter-chunk cadence (fake-stream proxy detection), and production baseline deltas of any OpenAI Chat Completions (`/v1/chat/completions`), OpenAI Responses (`/v1/responses`), or Anthropic-native (`/v1/messages`) streaming endpoint — from where your code actually runs.
 
 One file, standard library only, Python 3.9+. Run directly or zero-clone via `uvx`:
 
@@ -17,36 +17,49 @@ python3 llm_latency.py --base-url https://api.openai.com/v1 --model gpt-6.2-sol 
 ```
 
 ```
-model        n  success  ttft p50  ttft p95  total p50  total p95  tok/s p50
------------  -  -------  --------  --------  ---------  ---------  ---------
-gpt-6.2-sol  20   99.5%   0.612 s   1.904 s    4.310 s    6.722 s       58.3
+model        n  success  ttft p50  ttft p95  total p50  total p95  tok/s p50  tok/s basis
+-----------  -  -------  --------  --------  ---------  ---------  ---------  -----------
+gpt-6.2-sol  20   99.5%   0.612 s   1.904 s    4.310 s    6.722 s       58.3      visible
 ```
 
 (The numbers above are illustrative, not a measurement.)
 
+## What's New in `v0.3.0`
+
+- **OpenAI `/v1/responses` Streaming Protocol (`--api responses`)**: First-class benchmarking for Codex CLI / GPT-6.2 native `/v1/responses` streams (`response.output_text.delta`, `response.reasoning_summary_text.delta` / `response.reasoning_text.delta`, and `response.completed` `output_tokens` + `reasoning_tokens` extraction).
+- **SSE Inter-Chunk Cadence & Fake-Stream Proxy Detection (`--detect-fake-stream`)**: Tracks per-chunk arrival timestamps (`chunk_count`, `p50_chunk_gap_ms`, `max_chunk_gap_ms`, `<5ms` `burst_ratio`) and classifies streams into `genuine_sse`, `suspect_buffered` (long `>=0.8s` initial wait followed by an instant `<80ms` burst dump of buffered chunks), or `single_chunk`.
+- **Live 46-Model Production Baseline Delta (`--compare-baseline [URL]`)**: Fetches the weekly CC BY 4.0 production telemetry snapshot (`https://byesu.com/benchmarks/latest.json` by default, or a custom URL / local JSON file) and prints side-by-side deltas for `ttft p50`, `ttft p95`, and `tok/s`.
+
 ## Why
 
-Vendor status pages tell you whether an API is up. They do not tell you how long your users wait for the first token from your region, through your proxy, with your prompt. This script answers that with a few dozen real requests, and gives you percentiles instead of one average.
+Vendor status pages tell you whether an API is up. They do not tell you how long your users wait for the first token from your region, through your proxy, with your prompt — or whether an intermediary proxy buffers the full completion in memory before dumping fake SSE frames at the end. This script answers both with a few dozen real requests, and gives you percentiles instead of one average.
 
 ## Usage
 
-Compare several models on the same endpoint:
+Compare several models on an OpenAI Chat Completions endpoint:
 
 ```bash
 python3 llm_latency.py --base-url https://api.openai.com/v1 \
   --model gpt-6.1-sol --model gpt-6-luna -n 30 -c 3
 ```
 
-Anthropic Messages API:
+OpenAI Native `/v1/responses` API with fake-stream proxy auditing and production baseline delta:
+
+```bash
+python3 llm_latency.py --api responses --base-url https://byesu.com/v1 \
+  --model gpt-6.2-sol -n 20 --detect-fake-stream --compare-baseline
+```
+
+Anthropic Messages API (`/v1/messages`):
 
 ```bash
 python3 llm_latency.py --api anthropic --base-url https://api.anthropic.com \
-  --model claude-opus-5-5 -n 20
+  --model claude-opus-5-5 -n 20 --detect-fake-stream --compare-baseline
 ```
 
-Any gateway or self-hosted server that speaks one of the two formats works the same way: point `--base-url` at it.
+Any gateway or self-hosted server that speaks one of the three wire formats works the same way: point `--base-url` at it.
 
-Use your own prompt and keep the raw data:
+Use your own prompt and keep the raw data (per-request cadence metrics and baseline deltas are written to JSON/CSV automatically):
 
 ```bash
 python3 llm_latency.py --base-url https://api.openai.com/v1 --model gpt-6.1-sol \
@@ -55,17 +68,19 @@ python3 llm_latency.py --base-url https://api.openai.com/v1 --model gpt-6.1-sol 
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `--base-url` | required | Up to and including `/v1` for OpenAI-style endpoints; the host root for Anthropic |
+| `--base-url` | required | Up to and including `/v1` for OpenAI-style (`/chat/completions` & `/responses`) endpoints; host root for Anthropic |
 | `--model` | required | Model ID; repeat to compare |
-| `--api` | `openai` | `openai` (Chat Completions) or `anthropic` (Messages) |
+| `--api` | `openai` | `openai` (`/chat/completions`), `responses` (`/responses`), or `anthropic` (`/v1/messages`) |
 | `--api-key` | `$LLM_API_KEY` | Never logged or written to the output files |
 | `-n` | 20 | Measured requests per model |
 | `-c` | 1 | Parallel requests |
 | `--warmup` | 1 | Unmeasured requests first, so connection setup and cold caches do not skew the run |
-| `--max-tokens` | 512 | Output cap per request |
+| `--max-tokens` | 512 | Output cap per request (`max_completion_tokens`, `max_output_tokens`, or `max_tokens`) |
 | `--timeout` | 120 | Socket timeout in seconds |
-| `--count-reasoning` | off | Treat streamed reasoning text as the first token |
-| `--json`, `--csv` | off | Write results to a file |
+| `--count-reasoning` | off | Treat streamed reasoning/thinking text as the first token |
+| `--detect-fake-stream` | off | Add `gap p50`, `burst<5ms`, and `stream` verdict columns to detect buffered fake-SSE proxies |
+| `--compare-baseline [URL]` | off | Compare `ttft p50`, `ttft p95`, and `tok/s` against `https://byesu.com/benchmarks/latest.json` (or custom URL) |
+| `--json`, `--csv` | off | Write summaries, baseline comparisons, and per-request cadence metrics to a file |
 
 The exit code is 0 only when every request succeeded, so the script can gate a deploy or run from cron.
 
@@ -73,7 +88,7 @@ The exit code is 0 only when every request succeeded, so the script can gate a d
 
 - **ttft**: seconds from sending the request to the first streamed content token. For reasoning models this includes thinking time, because that is what the user waits for. Pass `--count-reasoning` to stop the clock at the first reasoning token instead.
 - **total**: seconds from sending the request to the end of the stream.
-- **tok/s**: output tokens divided by generation time. Token counts come from the `usage` block when the server sends one. When it does not, tokens are estimated as characters / 4 and the column is prefixed with `~`. For reasoning models the count and the clock are matched: on OpenAI-style endpoints reasoning tokens are subtracted when the server reports them; on the Anthropic format, where hidden thinking is included in `output_tokens`, the clock starts at `message_start`. If an OpenAI-style server hides reasoning and does not report it separately, tok/s will read too high.
+- **tok/s**: output tokens divided by generation time. Token counts come from the `usage` block when the server sends one. When it does not, tokens are estimated as characters / 4 and the column is prefixed with `~`. For reasoning models the count and the clock are matched: on OpenAI Chat Completions and `/v1/responses`, reasoning tokens are subtracted when the server reports them; on the Anthropic format, where hidden thinking is included in `output_tokens`, the clock starts at `message_start`. If an OpenAI-style server hides reasoning and does not report it separately, tok/s will read too high.
 - **tok/s basis**: because of this, tok/s does not always measure the same thing. Each result in `--json` / `--csv` has a `tps_basis` field, and the table shows it per model:
   - `visible`: visible tokens over the visible stream (reported reasoning tokens subtracted)
   - `all_output`: all output tokens, thinking included, over the time from generation start (Anthropic format, or streamed reasoning)
@@ -81,7 +96,11 @@ The exit code is 0 only when every request succeeded, so the script can gate a d
   - `estimated`: tokens estimated from characters
 
   Only compare tok/s between rows with the same basis. A value such as `no_reasoning_info+visible` means the runs for that model did not all use the same basis.
-- **success**: HTTP 2xx, at least one content token, and a proper end of stream. A stream that is cut off without `[DONE]` or `message_stop`, or that carries an error event, counts as a failure even though the status was 200.
+- **stream cadence (`--detect-fake-stream`)**: given content-bearing SSE chunk arrival timestamps `t_0 .. t_{k-1}` (when `k >= 4`), inter-chunk gaps `g_i = (t_i - t_{i-1}) * 1000` ms are measured alongside `burst_ratio` (fraction of gaps `< 5.0` ms):
+  - `genuine_sse`: progressive token delivery across distinct network arrival windows (`k >= 2`)
+  - `suspect_buffered`: `k >= 6`, `ttft >= 0.8s`, total delivery window `(t_{k-1} - t_0) < 80ms`, and `burst_ratio >= 0.8` — characteristic of a non-streaming translation proxy buffering the full response and replaying synthetic SSE lines at completion
+  - `single_chunk`: entire output arrived in a single content event (`k == 1`)
+- **success**: HTTP 2xx, at least one content token, and a proper end of stream. A stream that is cut off without `[DONE]`, `response.completed`, or `message_stop`, or that carries an error event, counts as a failure even though the status was 200.
 
 ## Reading the results honestly
 
@@ -96,7 +115,7 @@ The exit code is 0 only when every request succeeded, so the script can gate a d
 python3 -m unittest discover -s tests -v
 ```
 
-The tests start a local mock server. They need no network and no API key.
+The tests start a local mock server covering `/v1/chat/completions`, `/v1/responses`, `/v1/messages`, fake-stream burst detection, and `/benchmarks/latest.json` baseline deltas. They need no network and no API key.
 
 ## Methodology, Gateway Protocol Overhead & Verification Tools
 
@@ -118,7 +137,7 @@ In our [December 2026 46-Model Production Latency & Tail-Convergence Report](htt
 
 ### 2. Gateway Protocol Overhead & 5-Probe Fidelity Auditing
 
-Native pass-through gateways forward upstream SSE frames (`POST /v1/messages` and `POST /v1/responses`) incrementally across distinct arrival windows while preserving cryptographic `thinking.signature` blocks, `strict: true` tool-call schemas, and `cache_read_input_tokens` / `cached_tokens` counters. Buffered translation proxies often hold the response until completion (`ttft ≈ total`) or strip cache breakpoints.
+Native pass-through gateways forward upstream SSE frames (`POST /v1/messages` and `POST /v1/responses`) incrementally across distinct arrival windows while preserving cryptographic `thinking.signature` blocks, `strict: true` tool-call schemas, and `cache_read_input_tokens` / `cached_tokens` counters. Buffered translation proxies often hold the response until completion (`ttft ≈ total`, caught by `--detect-fake-stream`) or strip cache breakpoints.
 
 Companion zero-key browser & zero-install CLI verification tools:
 
@@ -139,7 +158,7 @@ Companion zero-key browser & zero-install CLI verification tools:
   - Latest JSON snapshot: <https://byesu.com/benchmarks/latest.json> (interactive view: [byesu.com/benchmarks](https://byesu.com/benchmarks))
   - Historical CSV series: <https://byesu.com/benchmarks/llm-api-latency.csv>
   - Verified 2026–2027 model shutdown & silent-reroute feed: <https://docs.byesu.com/data/deprecations-2026.json>
-- **Official MCP Registry server — `io.github.amdmsz/byesu-mcp` (`v0.2.5`)**: Zero-dependency Python stdlib MCP server ([amdmsz/byesu-mcp](https://github.com/amdmsz/byesu-mcp)) with **9 read-only tools** for live model latency & uptime (`get_llm_benchmarks`), prompt-cache log diagnostics (`analyze_cache_trace`), model comparisons & routing selection (`compare_models`), deprecation scanning (`audit_model_deprecations`), `validate_strict_json_schema`, `generate_verification_suite`, `lookup_api_error`, `get_client_setup`, and `get_gateway_overview`:
+- **Official MCP Registry server — `io.github.amdmsz/byesu-mcp` (`v0.3.0`)**: Zero-dependency Python stdlib MCP server ([amdmsz/byesu-mcp](https://github.com/amdmsz/byesu-mcp)) exposing **11 read-only tools**, **3 MCP Resources** (`byesu://gateway/endpoints`, `byesu://deprecations/2026`, `byesu://benchmarks/latest`), and **3 MCP Prompts** — including multi-file line-numbered deprecation & parameter-trap auditing (`scan_codebase_deprecations`), B2B `New-API` / `One-API` / `LiteLLM` upstream peering configuration (`generate_upstream_peering_config`), prompt-cache log diagnostics (`analyze_cache_trace`), live benchmarks (`get_llm_benchmarks`), `validate_strict_json_schema`, `generate_verification_suite`, `lookup_api_error`, `compare_models`, `get_client_setup`, `audit_model_deprecations`, and `get_gateway_overview`:
   ```bash
   claude mcp add byesu-docs -- uvx --from git+https://github.com/amdmsz/byesu-mcp byesu-mcp
   ```
