@@ -5,6 +5,7 @@
 import io
 import json
 import os
+import socket
 import sys
 import tempfile
 import threading
@@ -70,6 +71,18 @@ class Mock(BaseHTTPRequestHandler):
         self.send_response(404)
         self.end_headers()
 
+    def _extract_prefix(self, body: dict) -> str:
+        sys_field = body.get("system")
+        if isinstance(sys_field, list) and sys_field and isinstance(sys_field[0], dict):
+            return str(sys_field[0].get("text") or "")
+        msgs = body.get("messages")
+        if isinstance(msgs, list) and msgs and isinstance(msgs[0], dict) and msgs[0].get("role") == "system":
+            return str(msgs[0].get("content") or "")
+        inp = body.get("input")
+        if isinstance(inp, list) and inp and isinstance(inp[0], dict) and inp[0].get("role") == "system":
+            return str(inp[0].get("content") or "")
+        return ""
+
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         model = body["model"]
@@ -94,7 +107,18 @@ class Mock(BaseHTTPRequestHandler):
             self.wfile.flush()
             return
 
-        time.sleep(FIRST_DELAY)
+        prefix = self._extract_prefix(body)
+        is_large_prefix = len(prefix) >= 2000
+        cache_hit = False
+        if is_large_prefix and model != "nocache-proxy":
+            key_sig = (self.path, model, prefix)
+            if key_sig in self.server.cached_prefixes:
+                cache_hit = True
+            else:
+                self.server.cached_prefixes.add(key_sig)
+
+        delay = 0.03 if (is_large_prefix and cache_hit) else FIRST_DELAY
+        time.sleep(delay)
         if self.path.endswith("/responses"):
             self._sse({"type": "response.created", "response": {"id": "resp_1"}}, event="response.created")
             if model == "resp-failed":
@@ -115,7 +139,12 @@ class Mock(BaseHTTPRequestHandler):
                     event="response.output_text.delta",
                 )
                 time.sleep(CHUNK_DELAY)
-            usage = {"output_tokens": 40, "output_tokens_details": {"reasoning_tokens": 0}}
+            usage = {
+                "input_tokens": 2450 if is_large_prefix else 24,
+                "input_tokens_details": {"cached_tokens": 2410 if cache_hit else 0},
+                "output_tokens": 40,
+                "output_tokens_details": {"reasoning_tokens": 0},
+            }
             if model == "resp-reasoner":
                 usage = {"output_tokens": 540, "output_tokens_details": {"reasoning_tokens": 500}}
             self._sse(
@@ -125,7 +154,15 @@ class Mock(BaseHTTPRequestHandler):
             return
 
         if self.path.endswith("/messages"):
-            self._sse({"type": "message_start", "message": {"usage": {"output_tokens": 1}}}, event="message_start")
+            msg_usage = {"input_tokens": 40, "output_tokens": 1}
+            if is_large_prefix and model != "nocache-proxy":
+                msg_usage = {
+                    "input_tokens": 40,
+                    "cache_creation_input_tokens": 0 if cache_hit else 2410,
+                    "cache_read_input_tokens": 2410 if cache_hit else 0,
+                    "output_tokens": 1,
+                }
+            self._sse({"type": "message_start", "message": {"usage": msg_usage}}, event="message_start")
             if model == "silent-thinker":
                 self._sse({"type": "content_block_start", "content_block": {"type": "thinking", "thinking": ""}})
                 time.sleep(0.2)
@@ -151,8 +188,151 @@ class Mock(BaseHTTPRequestHandler):
         if model == "reasoner":
             self._sse({"choices": [], "usage": {"completion_tokens": 1040, "completion_tokens_details": {"reasoning_tokens": 1000}}})
         elif model != "no-usage":
-            self._sse({"choices": [], "usage": {"completion_tokens": 40}})
+            chat_usage = {"completion_tokens": 40}
+            if is_large_prefix:
+                chat_usage["prompt_tokens"] = 2450
+                chat_usage["prompt_tokens_details"] = {"cached_tokens": 2410 if cache_hit else 0}
+            self._sse({"choices": [], "usage": chat_usage})
         self._sse(raw=b"[DONE]")
+
+
+class PureOfflineUnitTests(unittest.TestCase):
+    """Pure offline unit tests requiring zero loopback sockets."""
+
+    def test_version_is_0_4_0(self):
+        self.assertEqual(L.__version__, "0.4.0")
+
+    def test_format_markdown_table_base_and_fake_stream_columns(self):
+        summaries = [
+            {
+                "model": "claude-opus-5-5",
+                "requests": 20,
+                "success_rate": 99.5,
+                "ttft_p50_s": 1.88,
+                "ttft_p95_s": 4.92,
+                "tps_p50": 138.4,
+                "tokens_estimated": False,
+                "p50_chunk_gap_ms": 18.5,
+                "burst_ratio_p50": 0.04,
+                "stream_verdict": "genuine_sse",
+            },
+            {
+                "model": "custom-proxy",
+                "requests": 20,
+                "success_rate": 95.0,
+                "ttft_p50_s": 3.40,
+                "ttft_p95_s": 5.10,
+                "tps_p50": 62.0,
+                "tokens_estimated": True,
+                "p50_chunk_gap_ms": 0.9,
+                "burst_ratio_p50": 0.95,
+                "stream_verdict": "suspect_buffered",
+            },
+        ]
+        md_basic = L.format_markdown_table(summaries, detect_fake_stream=False)
+        self.assertIn("| Model | Success | TTFT p50 | TTFT p95 | tok/s p50 |", md_basic)
+        self.assertNotIn("Stream Verdict", md_basic)
+        self.assertIn("| `claude-opus-5-5` | 99.5% | 1.88s | 4.92s | 138.4 |", md_basic)
+        self.assertIn("| `custom-proxy` | 95.0% | 3.4s | 5.1s | ~62.0 |", md_basic)
+        self.assertIn("https://github.com/amdmsz/llm-latency", md_basic)
+        self.assertIn("https://byesu.com/benchmarks", md_basic)
+
+        md_stream = L.format_markdown_table(summaries, detect_fake_stream=True)
+        self.assertIn(
+            "| Model | Success | TTFT p50 | TTFT p95 | tok/s p50 | Gap p50 | Burst<5ms | Stream Verdict |",
+            md_stream,
+        )
+        self.assertIn("`genuine_sse`", md_stream)
+        self.assertIn("`suspect_buffered`", md_stream)
+        self.assertIn("95.0%", md_stream)
+
+    def test_verify_prompt_cache_offline_anthropic_openai_and_stateless(self):
+        # 1) Anthropic /v1/messages with cache_control={"type": "ephemeral"}
+        seen_calls = []
+
+        def fake_anthropic_requester(turn_idx, path, headers, body):
+            seen_calls.append((turn_idx, path, headers, body))
+            if turn_idx == 1:
+                return {
+                    "ok": True,
+                    "status": 200,
+                    "ttft_s": 1.60,
+                    "total_s": 1.85,
+                    "usage": {"input_tokens": 36, "cache_creation_input_tokens": 2418, "cache_read_input_tokens": 0},
+                }
+            return {
+                "ok": True,
+                "status": 200,
+                "ttft_s": 0.32,
+                "total_s": 0.55,
+                "usage": {"input_tokens": 36, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 2418},
+            }
+
+        res_anth = L.verify_prompt_cache(
+            "anthropic",
+            "https://byesu.com",
+            "claude-opus-5-5",
+            "sk-offline",
+            nonce="unitnonce01",
+            requester=fake_anthropic_requester,
+        )
+        self.assertEqual(len(seen_calls), 2)
+        self.assertEqual(seen_calls[0][1], "/v1/messages")
+        self.assertEqual(seen_calls[0][3]["system"][0]["cache_control"], {"type": "ephemeral"})
+        # Identical prefix across Turn 1 & Turn 2, containing the per-run nonce
+        self.assertEqual(seen_calls[0][3]["system"][0]["text"], seen_calls[1][3]["system"][0]["text"])
+        self.assertIn("unitnonce01", seen_calls[0][3]["system"][0]["text"])
+        self.assertGreaterEqual(res_anth["approx_prefix_tokens"], 2200)
+        self.assertTrue(res_anth["ok"])
+        self.assertEqual(res_anth["cache_verdict"], "verified_stateful_cache")
+        self.assertEqual(res_anth["cache_creation_input_tokens"], 2418)
+        self.assertEqual(res_anth["cache_read_input_tokens"], 2418)
+        self.assertEqual(res_anth["cached_tokens"], 2418)
+        self.assertEqual(res_anth["turn1_ttft_s"], 1.6)
+        self.assertEqual(res_anth["turn2_ttft_s"], 0.32)
+        self.assertEqual(res_anth["ttft_speedup_x"], 5.0)
+
+        # 2) OpenAI /v1/responses automatic prefix caching
+        def fake_responses_requester(turn_idx, path, headers, body):
+            return {
+                "ok": True,
+                "status": 200,
+                "ttft_s": 1.20 if turn_idx == 1 else 0.40,
+                "total_s": 1.50,
+                "usage": {
+                    "input_tokens": 2440,
+                    "input_tokens_details": {"cached_tokens": 0 if turn_idx == 1 else 2304},
+                },
+            }
+
+        res_oai = L.verify_prompt_cache(
+            "responses",
+            "https://byesu.com/v1",
+            "gpt-6.2-sol",
+            "sk-offline",
+            requester=fake_responses_requester,
+        )
+        self.assertEqual(res_oai["cache_verdict"], "verified_stateful_cache")
+        self.assertEqual(res_oai["cached_tokens"], 2304)
+        self.assertEqual(res_oai["ttft_speedup_x"], 3.0)
+
+        # 3) Proxy stripping cache counters -> no_cache_counter
+        res_nocache = L.verify_prompt_cache(
+            "openai",
+            "https://example.com/v1",
+            "gpt-6.2-sol",
+            "sk-offline",
+            requester=lambda turn_idx, p, h, b: {
+                "ok": True,
+                "status": 200,
+                "ttft_s": 1.1,
+                "total_s": 1.4,
+                "usage": {"prompt_tokens": 2440, "prompt_tokens_details": {"cached_tokens": 0}},
+            },
+        )
+        self.assertTrue(res_nocache["ok"])
+        self.assertEqual(res_nocache["cache_verdict"], "no_cache_counter")
+        self.assertEqual(res_nocache["cached_tokens"], 0)
 
 
 class LatencyTests(unittest.TestCase):
@@ -160,8 +340,16 @@ class LatencyTests(unittest.TestCase):
     def setUpClass(cls):
         cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), Mock)
         cls.srv.seen = []
+        cls.srv.cached_prefixes = set()
         threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
         cls.base = f"http://127.0.0.1:{cls.srv.server_port}"
+        try:
+            with socket.create_connection(("127.0.0.1", cls.srv.server_port), timeout=1.0) as probe:
+                probe.sendall(b"GET /ping HTTP/1.0\r\n\r\n")
+                probe.recv(64)
+        except PermissionError as exc:
+            cls.srv.shutdown()
+            raise unittest.SkipTest(f"Loopback TCP sockets restricted in this sandbox: {exc}")
 
     @classmethod
     def tearDownClass(cls):
@@ -170,8 +358,8 @@ class LatencyTests(unittest.TestCase):
     def req(self, model, api="openai", base=None, **kw):
         return L.one_request(api, base or self.base + "/v1", model, "hi", 64, "sk-test", 10, kw.get("reasoning", False))
 
-    def test_version_is_0_3_0(self):
-        self.assertEqual(L.__version__, "0.3.0")
+    def test_version_is_0_4_0_loopback(self):
+        self.assertEqual(L.__version__, "0.4.0")
 
     def test_openai_stream_is_timed(self):
         r = self.req("m")
@@ -446,6 +634,61 @@ class LatencyTests(unittest.TestCase):
         self.assertEqual(L.quantile([1, 2, 3, 4, 5], 0.5), 3)
         self.assertAlmostEqual(L.quantile([1, 2, 3, 4], 0.95), 3.85)
         self.assertIsNone(L.quantile([], 0.5))
+
+    def test_verify_cache_and_markdown_cli_end_to_end(self):
+        # Anthropic stateful cache verification over loopback SSE
+        anth = L.verify_prompt_cache("anthropic", self.base, "claude-opus-5-5", "sk-test", timeout=10.0)
+        self.assertTrue(anth["ok"], anth["error"])
+        self.assertEqual(anth["cache_verdict"], "verified_stateful_cache")
+        self.assertEqual(anth["cached_tokens"], 2410)
+        self.assertGreater(anth["ttft_speedup_x"], 1.5)
+
+        # Stateless proxy without cache counters
+        miss = L.verify_prompt_cache("anthropic", self.base, "nocache-proxy", "sk-test", timeout=10.0)
+        self.assertTrue(miss["ok"], miss["error"])
+        self.assertEqual(miss["cache_verdict"], "no_cache_counter")
+        self.assertEqual(miss["cached_tokens"], 0)
+
+        # CLI run combining --api responses, --verify-cache, --detect-fake-stream, --markdown, and --json
+        with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tf:
+            json_path = tf.name
+        try:
+            md_out = io.StringIO()
+            with redirect_stdout(md_out):
+                rc = L.main(
+                    [
+                        "--api",
+                        "responses",
+                        "--base-url",
+                        self.base + "/v1",
+                        "--model",
+                        "gpt-6.2-sol",
+                        "--api-key",
+                        "sk-test",
+                        "-n",
+                        "2",
+                        "--warmup",
+                        "0",
+                        "--detect-fake-stream",
+                        "--verify-cache",
+                        "--markdown",
+                        "--json",
+                        json_path,
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            rendered = md_out.getvalue()
+            self.assertIn("| Model | Success | TTFT p50 | TTFT p95 | tok/s p50 | Gap p50 | Burst<5ms | Stream Verdict |", rendered)
+            self.assertIn("https://github.com/amdmsz/llm-latency", rendered)
+            self.assertIn("https://byesu.com/benchmarks", rendered)
+            self.assertIn("`verified_stateful_cache`", rendered)
+            with open(json_path, encoding="utf-8") as fh:
+                saved = json.load(fh)
+            self.assertEqual(saved["cache_verifications"][0]["cache_verdict"], "verified_stateful_cache")
+            self.assertEqual(saved["cache_verifications"][0]["cached_tokens"], 2410)
+        finally:
+            if os.path.exists(json_path):
+                os.remove(json_path)
 
 
 if __name__ == "__main__":

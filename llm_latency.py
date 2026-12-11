@@ -35,11 +35,12 @@ import ssl
 import sys
 import time
 import urllib.request
+import uuid
 from dataclasses import asdict, dataclass
 from typing import Optional
 from urllib.parse import urlparse
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 DEFAULT_PROMPT = "Write a 200-word explanation of how a hash table handles collisions."
 DEFAULT_BASELINE_URL = "https://byesu.com/benchmarks/latest.json"
 
@@ -466,6 +467,381 @@ def fmt(v, suffix=""):
     return "-" if v is None else f"{v}{suffix}"
 
 
+def build_cache_probe_prefix(nonce: str, clauses: int = 60) -> str:
+    """Build a deterministic ~2,400-token technical specification prefix scoped to a per-run nonce."""
+    lines = [
+        f"Technical Protocol Specification Corpus [Probe Nonce: {nonce}]",
+        "All clauses below define immutable state-machine invariants for multi-turn cache verification.",
+    ]
+    for idx in range(1, clauses + 1):
+        lines.append(
+            f"Clause {idx:03d} (run={nonce}): Distributed consensus replication requires monotonic "
+            f"epoch counters, quorum commit certificates, deterministic lease heartbeat bounds, "
+            f"cryptographic Merkle state digests, and idempotent client sequence tracking across "
+            f"partition recovery window #{idx * 17}."
+        )
+    return "\n".join(lines)
+
+
+def build_cache_verify_request(
+    api: str,
+    base_url: str,
+    model: str,
+    prefix: str,
+    turn_index: int,
+    max_tokens: int,
+    key: str,
+):
+    """Build (path, headers, raw_body) for Turn 1 (cache write) or Turn 2 (cache read)."""
+    u = urlparse(base_url)
+    url_prefix = u.path.rstrip("/")
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "text/event-stream",
+        "User-Agent": f"llm-latency/{__version__}",
+    }
+    user_turn_prompt = f"Verification turn {turn_index}: confirm Clause 001 with OK-{turn_index}."
+    if api == "anthropic":
+        path = url_prefix + ("/messages" if url_prefix.endswith("/v1") else "/v1/messages")
+        headers.update({"x-api-key": key, "anthropic-version": "2023-06-01"})
+        body = {
+            "model": model,
+            "max_tokens": max_tokens,
+            "stream": True,
+            "system": [
+                {
+                    "type": "text",
+                    "text": prefix,
+                    "cache_control": {"type": "ephemeral"},
+                }
+            ],
+            "messages": [{"role": "user", "content": user_turn_prompt}],
+        }
+    elif api == "responses":
+        path = url_prefix + "/responses"
+        headers["Authorization"] = f"Bearer {key}"
+        body = {
+            "model": model,
+            "max_output_tokens": max_tokens,
+            "stream": True,
+            "input": [
+                {"role": "system", "content": prefix},
+                {"role": "user", "content": user_turn_prompt},
+            ],
+        }
+    else:
+        path = url_prefix + "/chat/completions"
+        headers["Authorization"] = f"Bearer {key}"
+        body = {
+            "model": model,
+            "max_completion_tokens": max_tokens,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+            "messages": [
+                {"role": "system", "content": prefix},
+                {"role": "user", "content": user_turn_prompt},
+            ],
+        }
+    return path, headers, json.dumps(body).encode()
+
+
+def extract_cache_counters(api: str, usage_blocks: list[dict]) -> dict:
+    """Extract Anthropic or OpenAI prompt-cache token counters from collected usage blocks."""
+    cache_write = 0
+    cache_read = 0
+    openai_cached = 0
+    input_tokens = 0
+
+    for u in usage_blocks:
+        if not isinstance(u, dict):
+            continue
+        if u.get("cache_creation_input_tokens") is not None:
+            cache_write = max(cache_write, int(u.get("cache_creation_input_tokens") or 0))
+        if u.get("cache_read_input_tokens") is not None:
+            cache_read = max(cache_read, int(u.get("cache_read_input_tokens") or 0))
+        pt_details = u.get("prompt_tokens_details")
+        if isinstance(pt_details, dict) and pt_details.get("cached_tokens") is not None:
+            openai_cached = max(openai_cached, int(pt_details.get("cached_tokens") or 0))
+        in_details = u.get("input_tokens_details")
+        if isinstance(in_details, dict) and in_details.get("cached_tokens") is not None:
+            openai_cached = max(openai_cached, int(in_details.get("cached_tokens") or 0))
+        if u.get("cached_tokens") is not None:
+            openai_cached = max(openai_cached, int(u.get("cached_tokens") or 0))
+        for k in ("input_tokens", "prompt_tokens"):
+            if u.get(k) is not None:
+                input_tokens = max(input_tokens, int(u.get(k) or 0))
+
+    cached_tokens = cache_read if api == "anthropic" and cache_read > 0 else max(cache_read, openai_cached)
+    return {
+        "input_tokens": input_tokens,
+        "cache_creation_input_tokens": cache_write,
+        "cache_read_input_tokens": cache_read,
+        "cached_tokens": cached_tokens,
+    }
+
+
+def _execute_cache_probe_turn(
+    api: str,
+    base_url: str,
+    path: str,
+    headers: dict,
+    raw_body: bytes,
+    timeout: float,
+    count_reasoning: bool,
+    insecure: bool,
+) -> dict:
+    u = urlparse(base_url)
+    conn = None
+    t0 = time.perf_counter()
+    ttft_s: Optional[float] = None
+    usage_blocks: list[dict] = []
+    error = ""
+    status = 0
+    done = False
+    try:
+        if u.scheme == "https":
+            ctx = ssl._create_unverified_context() if insecure else ssl.create_default_context()
+            conn = http.client.HTTPSConnection(u.netloc, timeout=timeout, context=ctx)
+        else:
+            conn = http.client.HTTPConnection(u.netloc, timeout=timeout)
+        conn.request("POST", path, body=raw_body, headers=headers)
+        resp = conn.getresponse()
+        status = resp.status
+        if status // 100 != 2:
+            err_txt = resp.read(400).decode("utf-8", "replace").replace("\n", " ")
+            return {
+                "ok": False,
+                "status": status,
+                "ttft_s": None,
+                "total_s": time.perf_counter() - t0,
+                "usage_blocks": [],
+                "error": err_txt or f"HTTP {status}",
+            }
+
+        ctype = (resp.getheader("Content-Type") or "").lower()
+        if "application/json" in ctype and "text/event-stream" not in ctype:
+            raw_json = resp.read().decode("utf-8", "replace")
+            elapsed = time.perf_counter() - t0
+            parsed = json.loads(raw_json)
+            if isinstance(parsed.get("usage"), dict):
+                usage_blocks.append(parsed["usage"])
+            return {
+                "ok": True,
+                "status": status,
+                "ttft_s": elapsed,
+                "total_s": elapsed,
+                "usage_blocks": usage_blocks,
+                "error": "",
+            }
+
+        for raw in resp:
+            line = raw.decode("utf-8", "replace").strip()
+            if not line.startswith("data:"):
+                continue
+            payload = line[5:].strip()
+            if payload == "[DONE]":
+                done = True
+                break
+            try:
+                data = json.loads(payload)
+            except ValueError:
+                continue
+            if isinstance(data.get("usage"), dict):
+                usage_blocks.append(data["usage"])
+            if isinstance((data.get("message") or {}).get("usage"), dict):
+                usage_blocks.append(data["message"]["usage"])
+            if isinstance((data.get("response") or {}).get("usage"), dict):
+                usage_blocks.append(data["response"]["usage"])
+
+            text, _, err_msg, _, _ = parse_event(api, data, count_reasoning)
+            if err_msg:
+                error = err_msg
+                break
+            now_rel = time.perf_counter() - t0
+            if text and ttft_s is None:
+                ttft_s = now_rel
+            if api == "anthropic" and data.get("type") == "message_stop":
+                done = True
+                break
+            if api == "responses" and data.get("type") == "response.completed":
+                done = True
+                break
+
+        total_s = time.perf_counter() - t0
+        if not error and ttft_s is None:
+            error = "stream ended without content"
+        elif not error and not done:
+            error = "stream ended without a terminator"
+        return {
+            "ok": not bool(error),
+            "status": status,
+            "ttft_s": ttft_s,
+            "total_s": total_s,
+            "usage_blocks": usage_blocks,
+            "error": error,
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "status": status,
+            "ttft_s": ttft_s,
+            "total_s": time.perf_counter() - t0,
+            "usage_blocks": usage_blocks,
+            "error": f"{type(exc).__name__}: {exc}"[:200],
+        }
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def verify_prompt_cache(
+    api: str,
+    base_url: str,
+    model: str,
+    key: str,
+    timeout: float = 120.0,
+    max_tokens: int = 32,
+    count_reasoning: bool = False,
+    insecure: bool = False,
+    nonce: Optional[str] = None,
+    requester=None,
+) -> dict:
+    """Execute a 2-turn (~2,400-token nonced prefix) probe to verify stateful prompt caching."""
+    run_nonce = nonce or uuid.uuid4().hex[:12]
+    prefix = build_cache_probe_prefix(run_nonce)
+    approx_prefix_tokens = max(2048, round(len(prefix) / 4.7))
+
+    turn_records = []
+    for turn_idx in (1, 2):
+        path, headers, raw_body = build_cache_verify_request(
+            api, base_url, model, prefix, turn_idx, max_tokens, key
+        )
+        if requester is not None:
+            sim = requester(turn_idx, path, headers, json.loads(raw_body.decode()))
+            usage_field = sim.get("usage_blocks")
+            if usage_field is None:
+                u_single = sim.get("usage")
+                usage_field = [u_single] if isinstance(u_single, dict) else []
+            rec = {
+                "ok": bool(sim.get("ok", True)),
+                "status": int(sim.get("status", 200)),
+                "ttft_s": sim.get("ttft_s"),
+                "total_s": sim.get("total_s"),
+                "usage_blocks": usage_field,
+                "error": str(sim.get("error") or ""),
+            }
+        else:
+            rec = _execute_cache_probe_turn(
+                api, base_url, path, headers, raw_body, timeout, count_reasoning, insecure
+            )
+        turn_records.append(rec)
+
+    t1, t2 = turn_records[0], turn_records[1]
+    c1 = extract_cache_counters(api, t1["usage_blocks"])
+    c2 = extract_cache_counters(api, t2["usage_blocks"])
+
+    both_ok = bool(t1["ok"] and t2["ok"])
+    cached_tokens = c2["cached_tokens"]
+    cache_verdict = "verified_stateful_cache" if (both_ok and cached_tokens > 0) else "no_cache_counter"
+
+    t1_ttft = None if t1["ttft_s"] is None else round(float(t1["ttft_s"]), 3)
+    t2_ttft = None if t2["ttft_s"] is None else round(float(t2["ttft_s"]), 3)
+    speedup = (
+        round(float(t1["ttft_s"]) / float(t2["ttft_s"]), 2)
+        if (t1["ttft_s"] is not None and t2["ttft_s"] is not None and float(t2["ttft_s"]) > 0)
+        else None
+    )
+
+    err_parts = []
+    if not t1["ok"]:
+        err_parts.append(f"turn1: {t1['error'] or ('HTTP ' + str(t1['status']))}")
+    if not t2["ok"]:
+        err_parts.append(f"turn2: {t2['error'] or ('HTTP ' + str(t2['status']))}")
+
+    return {
+        "model": model,
+        "api": api,
+        "nonce": run_nonce,
+        "approx_prefix_tokens": approx_prefix_tokens,
+        "ok": both_ok,
+        "cache_verdict": cache_verdict,
+        "cached_tokens": cached_tokens,
+        "cache_creation_input_tokens": max(c1["cache_creation_input_tokens"], c2["cache_creation_input_tokens"]),
+        "cache_read_input_tokens": c2["cache_read_input_tokens"],
+        "turn1_cached_tokens": c1["cached_tokens"],
+        "turn1_ttft_s": t1_ttft,
+        "turn2_ttft_s": t2_ttft,
+        "ttft_speedup_x": speedup,
+        "error": "; ".join(err_parts),
+    }
+
+
+def format_markdown_table(summaries: list[dict], detect_fake_stream: bool = False) -> str:
+    """Render a copy-pasteable GitHub-Flavored Markdown benchmark table with attribution footer."""
+    headers = ["Model", "Success", "TTFT p50", "TTFT p95", "tok/s p50"]
+    align = ["---", "---:", "---:", "---:", "---:"]
+    if detect_fake_stream:
+        headers.extend(["Gap p50", "Burst<5ms", "Stream Verdict"])
+        align.extend(["---:", "---:", "---"])
+
+    lines = [
+        "| " + " | ".join(headers) + " |",
+        "| " + " | ".join(align) + " |",
+    ]
+    for s in summaries:
+        tps_cell = ("~" if s.get("tokens_estimated") else "") + fmt(s.get("tps_p50"))
+        cells = [
+            f"`{s.get('model', '')}`",
+            fmt(s.get("success_rate"), "%"),
+            fmt(s.get("ttft_p50_s"), "s"),
+            fmt(s.get("ttft_p95_s"), "s"),
+            tps_cell,
+        ]
+        if detect_fake_stream:
+            b_pct = None if s.get("burst_ratio_p50") is None else round(s["burst_ratio_p50"] * 100.0, 1)
+            verdict = s.get("stream_verdict")
+            cells.extend(
+                [
+                    fmt(s.get("p50_chunk_gap_ms"), "ms"),
+                    fmt(b_pct, "%"),
+                    f"`{verdict}`" if verdict else "-",
+                ]
+            )
+        lines.append("| " + " | ".join(cells) + " |")
+
+    lines.append("")
+    lines.append(
+        "_Measured with [llm-latency](https://github.com/amdmsz/llm-latency) · "
+        "Weekly 46-model production baseline (CC BY 4.0): [byesu.com/benchmarks](https://byesu.com/benchmarks)_"
+    )
+    return "\n".join(lines)
+
+
+def print_cache_verifications(verifications: list[dict], out=None, markdown: bool = False):
+    if out is None:
+        out = sys.stdout
+    if markdown:
+        print("\n| Model | Cache Verdict | Cached Tokens | Turn 1 TTFT | Turn 2 TTFT | TTFT Speedup |", file=out)
+        print("| --- | --- | ---: | ---: | ---: | ---: |", file=out)
+        for v in verifications:
+            print(
+                f"| `{v['model']}` | `{v['cache_verdict']}` | {v['cached_tokens']} | "
+                f"{fmt(v['turn1_ttft_s'], 's')} | {fmt(v['turn2_ttft_s'], 's')} | "
+                f"{fmt(v['ttft_speedup_x'], 'x')} |",
+                file=out,
+            )
+        return
+    print("\nPrompt cache verification (~2,400-token nonced prefix, Turn 1 write -> Turn 2 read):", file=out)
+    for v in verifications:
+        extra = f" | error={v['error']}" if v.get("error") else ""
+        print(
+            f"  {v['model']}: verdict={v['cache_verdict']} | cached_tokens={v['cached_tokens']} | "
+            f"turn1_ttft={fmt(v['turn1_ttft_s'], 's')} -> turn2_ttft={fmt(v['turn2_ttft_s'], 's')} "
+            f"({fmt(v['ttft_speedup_x'], 'x')}){extra}",
+            file=out,
+        )
+
+
 def print_table(rows, out=None, detect_fake_stream=False):
     if out is None:
         out = sys.stdout
@@ -532,6 +908,10 @@ def main(argv=None):
                    help="count streamed reasoning/thinking text as the first token")
     p.add_argument("--detect-fake-stream", action="store_true",
                    help="report SSE inter-chunk gap p50, <5ms burst ratio, and buffered fake-stream verdict")
+    p.add_argument("--verify-cache", action="store_true",
+                   help="run a 2-turn ~2,400-token nonced prefix probe to verify stateful prompt cache counters and TTFT speedup")
+    p.add_argument("--markdown", action="store_true",
+                   help="render results as a copy-pasteable GitHub-Flavored Markdown table")
     p.add_argument("--compare-baseline", nargs="?", const=DEFAULT_BASELINE_URL, default=None, metavar="URL",
                    help=f"compare against CC BY 4.0 production baseline JSON (default: {DEFAULT_BASELINE_URL})")
     p.add_argument("--insecure", action="store_true", help="skip TLS verification (local testing only)")
@@ -541,6 +921,8 @@ def main(argv=None):
     a = p.parse_args(argv)
     if not a.api_key:
         p.error("no API key: pass --api-key or set LLM_API_KEY")
+    if a.requests < 0 or (a.requests == 0 and not a.verify_cache):
+        p.error("-n/--requests must be >= 1 (or 0 when used with --verify-cache)")
     if a.prompt_file:
         with open(a.prompt_file, encoding="utf-8") as pf:
             prompt = pf.read()
@@ -548,20 +930,41 @@ def main(argv=None):
         prompt = a.prompt
 
     summaries, everything = [], []
-    for model in a.model:
-        def tick(r):
-            sys.stderr.write("." if r.ok else "x")
-            sys.stderr.flush()
-        sys.stderr.write(f"{model} ")
-        res = run(a.api, a.base_url, model, prompt, a.max_tokens, a.api_key, a.requests, a.concurrency,
-                  a.timeout, a.count_reasoning, a.insecure, a.warmup, tick)
-        sys.stderr.write("\n")
-        summaries.append(summarize(res))
-        everything.extend(res)
-    print_table(summaries, detect_fake_stream=a.detect_fake_stream)
+    if a.requests > 0:
+        for model in a.model:
+            def tick(r):
+                sys.stderr.write("." if r.ok else "x")
+                sys.stderr.flush()
+            sys.stderr.write(f"{model} ")
+            res = run(a.api, a.base_url, model, prompt, a.max_tokens, a.api_key, a.requests, a.concurrency,
+                      a.timeout, a.count_reasoning, a.insecure, a.warmup, tick)
+            sys.stderr.write("\n")
+            summaries.append(summarize(res))
+            everything.extend(res)
+        if a.markdown:
+            print(format_markdown_table(summaries, detect_fake_stream=a.detect_fake_stream))
+        else:
+            print_table(summaries, detect_fake_stream=a.detect_fake_stream)
+
+    cache_verifications = None
+    if a.verify_cache:
+        cache_verifications = [
+            verify_prompt_cache(
+                a.api,
+                a.base_url,
+                model,
+                a.api_key,
+                timeout=a.timeout,
+                max_tokens=min(64, max(16, a.max_tokens)),
+                count_reasoning=a.count_reasoning,
+                insecure=a.insecure,
+            )
+            for model in a.model
+        ]
+        print_cache_verifications(cache_verifications, markdown=a.markdown)
 
     comparisons = None
-    if a.compare_baseline:
+    if a.compare_baseline and summaries:
         try:
             baseline_data = fetch_baseline(a.compare_baseline, timeout=5.0, insecure=a.insecure)
             comparisons = [compare_with_baseline(s, baseline_data) for s in summaries]
@@ -580,14 +983,18 @@ def main(argv=None):
         }
         if comparisons is not None:
             payload["baseline_comparisons"] = comparisons
+        if cache_verifications is not None:
+            payload["cache_verifications"] = cache_verifications
         with open(a.json, "w", encoding="utf-8") as f:
             json.dump(payload, f, indent=1)
-    if a.csv:
+    if a.csv and everything:
         with open(a.csv, "w", newline="", encoding="utf-8") as f:
             w = csv.DictWriter(f, fieldnames=list(asdict(everything[0]).keys()))
             w.writeheader()
             w.writerows(asdict(r) for r in everything)
-    return 0 if all(s["success_rate"] == 100.0 for s in summaries) else 1
+    bench_ok = all(s["success_rate"] == 100.0 for s in summaries) if summaries else True
+    cache_ok = all(c["ok"] for c in cache_verifications) if cache_verifications else True
+    return 0 if (bench_ok and cache_ok) else 1
 
 
 if __name__ == "__main__":

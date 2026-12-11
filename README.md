@@ -1,6 +1,6 @@
-# llm-latency (`v0.3.0`)
+# llm-latency (`v0.4.0`)
 
-Measure time to first token, total latency, output speed, SSE inter-chunk cadence (fake-stream proxy detection), and production baseline deltas of any OpenAI Chat Completions (`/v1/chat/completions`), OpenAI Responses (`/v1/responses`), or Anthropic-native (`/v1/messages`) streaming endpoint — from where your code actually runs.
+Measure time to first token, total latency, output speed, SSE inter-chunk cadence (fake-stream proxy detection), stateful prompt-cache counters (`--verify-cache`), copy-pasteable GitHub-Flavored Markdown tables (`--markdown`), and production baseline deltas of any OpenAI Chat Completions (`/v1/chat/completions`), OpenAI Responses (`/v1/responses`), or Anthropic-native (`/v1/messages`) streaming endpoint — from where your code actually runs.
 
 One file, standard library only, Python 3.9+. Run directly or zero-clone via `uvx`:
 
@@ -24,11 +24,11 @@ gpt-6.2-sol  20   99.5%   0.612 s   1.904 s    4.310 s    6.722 s       58.3    
 
 (The numbers above are illustrative, not a measurement.)
 
-## What's New in `v0.3.0`
+## What's New in `v0.4.0`
 
-- **OpenAI `/v1/responses` Streaming Protocol (`--api responses`)**: First-class benchmarking for Codex CLI / GPT-6.2 native `/v1/responses` streams (`response.output_text.delta`, `response.reasoning_summary_text.delta` / `response.reasoning_text.delta`, and `response.completed` `output_tokens` + `reasoning_tokens` extraction).
-- **SSE Inter-Chunk Cadence & Fake-Stream Proxy Detection (`--detect-fake-stream`)**: Tracks per-chunk arrival timestamps (`chunk_count`, `p50_chunk_gap_ms`, `max_chunk_gap_ms`, `<5ms` `burst_ratio`) and classifies streams into `genuine_sse`, `suspect_buffered` (long `>=0.8s` initial wait followed by an instant `<80ms` burst dump of buffered chunks), or `single_chunk`.
-- **Live 46-Model Production Baseline Delta (`--compare-baseline [URL]`)**: Fetches the weekly CC BY 4.0 production telemetry snapshot (`https://byesu.com/benchmarks/latest.json` by default, or a custom URL / local JSON file) and prints side-by-side deltas for `ttft p50`, `ttft p95`, and `tok/s`.
+- **Stateful Prompt Cache Verification (`--verify-cache`)**: Executes a 2-turn probe with a deterministic `~2,400`-token synthetic technical specification prefix and a unique per-run nonce (so prior runs never taint Turn 1), attaches `cache_control: {"type": "ephemeral"}` on Anthropic `/v1/messages` (or tests automatic prefix caching on OpenAI `/v1/chat/completions` & `/v1/responses`), extracts `cache_creation_input_tokens` / `cache_read_input_tokens` or `cached_tokens`, and reports `cache_verdict` (`verified_stateful_cache` vs `no_cache_counter`), `cached_tokens`, `turn1_ttft_s`, `turn2_ttft_s`, and `ttft_speedup_x`.
+- **Copy-Pasteable GitHub-Flavored Markdown Output (`--markdown`)**: Renders a clean GFM benchmark table (`Model`, `Success`, `TTFT p50`, `TTFT p95`, `tok/s p50`, plus `Gap p50 / Burst<5ms / Stream Verdict` when `--detect-fake-stream` is active) ready for GitHub PRs, issues, and runbooks.
+- **OpenAI `/v1/responses`, Fake-Stream Detection & Baseline Delta (`v0.3.0`)**: Native `--api responses` streaming, `--detect-fake-stream` (`genuine_sse` vs `suspect_buffered`), and `--compare-baseline` against the weekly CC BY 4.0 46-model production snapshot.
 
 ## Why
 
@@ -50,11 +50,11 @@ python3 llm_latency.py --api responses --base-url https://byesu.com/v1 \
   --model gpt-6.2-sol -n 20 --detect-fake-stream --compare-baseline
 ```
 
-Anthropic Messages API (`/v1/messages`):
+Anthropic Messages API (`/v1/messages`) with stateful prompt-cache verification and GFM Markdown output:
 
 ```bash
-python3 llm_latency.py --api anthropic --base-url https://api.anthropic.com \
-  --model claude-opus-5-5 -n 20 --detect-fake-stream --compare-baseline
+python3 llm_latency.py --api anthropic --base-url https://byesu.com \
+  --model claude-opus-5-5 -n 20 --verify-cache --detect-fake-stream --compare-baseline --markdown
 ```
 
 Any gateway or self-hosted server that speaks one of the three wire formats works the same way: point `--base-url` at it.
@@ -79,6 +79,8 @@ python3 llm_latency.py --base-url https://api.openai.com/v1 --model gpt-6.1-sol 
 | `--timeout` | 120 | Socket timeout in seconds |
 | `--count-reasoning` | off | Treat streamed reasoning/thinking text as the first token |
 | `--detect-fake-stream` | off | Add `gap p50`, `burst<5ms`, and `stream` verdict columns to detect buffered fake-SSE proxies |
+| `--verify-cache` | off | Run a 2-turn `~2,400`-token nonced prefix probe to verify `cache_read_input_tokens` / `cached_tokens` and `ttft_speedup_x` |
+| `--markdown` | off | Render results as a copy-pasteable GitHub-Flavored Markdown table |
 | `--compare-baseline [URL]` | off | Compare `ttft p50`, `ttft p95`, and `tok/s` against `https://byesu.com/benchmarks/latest.json` (or custom URL) |
 | `--json`, `--csv` | off | Write summaries, baseline comparisons, and per-request cadence metrics to a file |
 
@@ -158,9 +160,10 @@ Companion zero-key browser & zero-install CLI verification tools:
   - Latest JSON snapshot: <https://byesu.com/benchmarks/latest.json> (interactive view: [byesu.com/benchmarks](https://byesu.com/benchmarks))
   - Historical CSV series: <https://byesu.com/benchmarks/llm-api-latency.csv>
   - Verified 2026–2027 model shutdown & silent-reroute feed: <https://docs.byesu.com/data/deprecations-2026.json>
-- **Official MCP Registry server — `io.github.amdmsz/byesu-mcp` (`v0.3.0`)**: Zero-dependency Python stdlib MCP server ([amdmsz/byesu-mcp](https://github.com/amdmsz/byesu-mcp)) exposing **11 read-only tools**, **3 MCP Resources** (`byesu://gateway/endpoints`, `byesu://deprecations/2026`, `byesu://benchmarks/latest`), and **3 MCP Prompts** — including multi-file line-numbered deprecation & parameter-trap auditing (`scan_codebase_deprecations`), B2B `New-API` / `One-API` / `LiteLLM` upstream peering configuration (`generate_upstream_peering_config`), prompt-cache log diagnostics (`analyze_cache_trace`), live benchmarks (`get_llm_benchmarks`), `validate_strict_json_schema`, `generate_verification_suite`, `lookup_api_error`, `compare_models`, `get_client_setup`, `audit_model_deprecations`, and `get_gateway_overview`:
+- **Official MCP Registry server — `io.github.amdmsz/byesu-mcp` (`v0.4.0`)**: Zero-dependency Python stdlib Triple-Threat package ([amdmsz/byesu-mcp](https://github.com/amdmsz/byesu-mcp)) exposing **13 read-only MCP tools**, **3 MCP Resources** (`byesu://gateway/endpoints`, `byesu://deprecations/2026`, `byesu://benchmarks/latest`), **3 MCP Prompts**, a **Composite GitHub Action** (`uses: amdmsz/byesu-mcp@v0.4.0`), and an **Installable Coding Agent Skill** (`npx skills add amdmsz/byesu-mcp`):
   ```bash
   claude mcp add byesu-docs -- uvx --from git+https://github.com/amdmsz/byesu-mcp byesu-mcp
+  npx skills add amdmsz/byesu-mcp
   ```
 - **Gateway architecture matrix & client setup guide**: [amdmsz/ai-api-china-guide](https://github.com/amdmsz/ai-api-china-guide) · [docs.byesu.com](https://docs.byesu.com/en/) · [Nov 2026 TTFT p50 vs p95 review](https://docs.byesu.com/en/articles/llm-api-benchmarks-review-2026-11).
 
