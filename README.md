@@ -1,5 +1,7 @@
 # llm-latency: LLM API Streaming TTFT p50/p95 Benchmark, Fake-Streaming Proxy Detector & 5-Probe Gateway Verifier
 
+**English** · [Русский](./README.ru.md) · [فارسی](./README.fa.md) · [Engineering Hub (`amdmsz.github.io`)](https://amdmsz.github.io/)
+
 > **Key Takeaways (Verified December 2026)**
 > - **Zero external dependencies (`v0.5.0`)**: Single-file Python 3.9+ standard-library CLI (`http.client`, `ssl`, `time.perf_counter`, `json`) benchmarking **3** native wire protocols — Anthropic Messages (`/v1/messages`), OpenAI Responses (`/v1/responses`), and OpenAI Chat Completions (`/v1/chat/completions`).
 > - **5 deterministic gateway probes (`--full-audit`)**: Audits **(1)** streaming `TTFT p50/p95` & `usage` token accounting, **(2)** sub-`5 ms` SSE inter-chunk burst cadence (`--detect-fake-stream`), **(3)** 2-turn `~2,400`-token stateful `0.1x` prompt cache hits (`--verify-cache`), **(4)** nested `strict: true` JSON Schema enforcement (`--verify-schema`), and **(5)** 2-turn cryptographic `thinking.signature` 1-byte tamper rejection (`--verify-signature`).
