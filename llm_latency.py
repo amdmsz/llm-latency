@@ -40,7 +40,7 @@ from dataclasses import asdict, dataclass
 from typing import Optional
 from urllib.parse import urlparse
 
-__version__ = "0.4.1"
+__version__ = "0.5.0"
 DEFAULT_PROMPT = "Write a 200-word explanation of how a hash table handles collisions."
 DEFAULT_BASELINE_URL = "https://byesu.com/benchmarks/latest.json"
 
@@ -812,8 +812,545 @@ def format_markdown_table(summaries: list[dict], detect_fake_stream: bool = Fals
     lines.append("")
     lines.append(
         "_Measured with [llm-latency](https://github.com/amdmsz/llm-latency) · "
-        "Weekly 46-model production baseline (CC BY 4.0): [byesu.com/benchmarks](https://byesu.com/benchmarks)_"
+        "Weekly production baseline (CC BY 4.0): [byesu.com/benchmarks](https://byesu.com/benchmarks)_"
     )
+    return "\n".join(lines)
+
+
+STRICT_PROBE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "service": {"type": "string"},
+        "http_port": {"type": "integer"},
+        "coupon_code": {"type": ["string", "null"]},
+        "routing": {
+            "type": "object",
+            "properties": {
+                "tls_enabled": {"type": "boolean"},
+                "fallback_region": {"type": ["string", "null"]},
+            },
+            "required": ["tls_enabled", "fallback_region"],
+            "additionalProperties": False,
+        },
+    },
+    "required": ["service", "http_port", "coupon_code", "routing"],
+    "additionalProperties": False,
+}
+
+
+def _matches_json_type(val, expected_type: str) -> bool:
+    if expected_type == "null":
+        return val is None
+    if expected_type == "boolean":
+        return isinstance(val, bool)
+    if expected_type == "integer":
+        return isinstance(val, int) and not isinstance(val, bool)
+    if expected_type == "number":
+        return isinstance(val, (int, float)) and not isinstance(val, bool)
+    if expected_type == "string":
+        return isinstance(val, str)
+    if expected_type == "object":
+        return isinstance(val, dict)
+    if expected_type == "array":
+        return isinstance(val, list)
+    return False
+
+
+def validate_against_strict_schema(obj, schema: dict, path: str = "$") -> tuple[bool, str]:
+    """Recursively validate a parsed JSON value against a strict JSON Schema subset."""
+    t_spec = schema.get("type")
+    allowed_types = [t_spec] if isinstance(t_spec, str) else list(t_spec or [])
+    if allowed_types and not any(_matches_json_type(obj, t) for t in allowed_types):
+        return False, f"{path}: expected type {allowed_types}, got {type(obj).__name__}"
+
+    if isinstance(obj, dict) and ("object" in allowed_types or "properties" in schema):
+        props = schema.get("properties") or {}
+        req_keys = schema.get("required") or []
+        for rk in req_keys:
+            if rk not in obj:
+                return False, f"{path}: missing required key '{rk}'"
+        if schema.get("additionalProperties") is False:
+            extra = [k for k in obj.keys() if k not in props]
+            if extra:
+                return False, f"{path}: unexpected additional properties {extra}"
+        for k, sub_schema in props.items():
+            if k in obj and isinstance(sub_schema, dict):
+                ok_sub, reason = validate_against_strict_schema(obj[k], sub_schema, f"{path}.{k}")
+                if not ok_sub:
+                    return False, reason
+    return True, ""
+
+
+def _post_json_probe(
+    base_url: str,
+    path: str,
+    headers: dict,
+    raw_body: bytes,
+    timeout: float,
+    insecure: bool,
+) -> dict:
+    """Execute a synchronous JSON HTTP(S) POST probe and parse JSON body or status error."""
+    u = urlparse(base_url)
+    conn = None
+    t0 = time.perf_counter()
+    status = 0
+    try:
+        if u.scheme == "https":
+            ctx = ssl._create_unverified_context() if insecure else ssl.create_default_context()
+            conn = http.client.HTTPSConnection(u.netloc, timeout=timeout, context=ctx)
+        else:
+            conn = http.client.HTTPConnection(u.netloc, timeout=timeout)
+        conn.request("POST", path, body=raw_body, headers=headers)
+        resp = conn.getresponse()
+        status = resp.status
+        raw_bytes = resp.read()
+        elapsed = time.perf_counter() - t0
+        raw_txt = raw_bytes.decode("utf-8", "replace")
+        parsed = None
+        try:
+            parsed = json.loads(raw_txt)
+        except ValueError:
+            parsed = None
+        return {
+            "status": status,
+            "total_s": elapsed,
+            "body": parsed,
+            "raw_text": raw_txt,
+            "error": "" if (200 <= status < 300) else (raw_txt[:240].replace("\n", " ") or f"HTTP {status}"),
+        }
+    except Exception as exc:
+        return {
+            "status": status,
+            "total_s": time.perf_counter() - t0,
+            "body": None,
+            "raw_text": "",
+            "error": f"{type(exc).__name__}: {exc}"[:200],
+        }
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def flip_signature_byte(signature: str) -> str:
+    """Flip 1 deterministic character near the middle of an Anthropic thinking.signature string."""
+    if not signature:
+        return "A"
+    idx = len(signature) // 2
+    ch = signature[idx]
+    replacement = "B" if ch == "A" else "A"
+    return signature[:idx] + replacement + signature[idx + 1 :]
+
+
+def build_signature_verify_request(
+    base_url: str,
+    model: str,
+    messages: list[dict],
+    budget_tokens: int,
+    max_tokens: int,
+    key: str,
+):
+    """Build (path, headers, raw_body) for Anthropic /v1/messages extended thinking signature probe."""
+    u = urlparse(base_url)
+    url_prefix = u.path.rstrip("/")
+    path = url_prefix + ("/messages" if url_prefix.endswith("/v1") else "/v1/messages")
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "x-api-key": key,
+        "anthropic-version": "2023-06-01",
+        "User-Agent": f"llm-latency/{__version__}",
+    }
+    eff_max = max(max_tokens, budget_tokens + 256)
+    body = {
+        "model": model,
+        "max_tokens": eff_max,
+        "thinking": {"type": "enabled", "budget_tokens": budget_tokens},
+        "messages": messages,
+    }
+    return path, headers, json.dumps(body).encode()
+
+
+def verify_thinking_signature(
+    base_url: str,
+    model: str,
+    key: str,
+    timeout: float = 120.0,
+    budget_tokens: int = 1024,
+    max_tokens: int = 1536,
+    insecure: bool = False,
+    requester=None,
+) -> dict:
+    """2-turn Anthropic /v1/messages cryptographic thinking.signature probe.
+
+    Turn 1 requests extended thinking (budget_tokens=1024) and checks signature length >= 64.
+    Turn 2 replays the assistant thinking block with 1 byte flipped in signature and verifies
+    upstream returns HTTP 400 cryptographic rejection vs HTTP 200 stripped-thinking proxy.
+    """
+    q1 = {"role": "user", "content": "Compute 37 * 43 and reply with only the integer result."}
+    path1, headers1, raw1 = build_signature_verify_request(
+        base_url, model, [q1], budget_tokens, max_tokens, key
+    )
+    if requester is not None:
+        r1 = requester(1, path1, headers1, json.loads(raw1.decode()))
+    else:
+        r1 = _post_json_probe(base_url, path1, headers1, raw1, timeout, insecure)
+
+    status1 = int(r1.get("status", 0))
+    body1 = r1.get("body") if isinstance(r1.get("body"), dict) else {}
+    if status1 // 100 != 2:
+        return {
+            "model": model,
+            "ok": False,
+            "signature_verdict": "turn1_http_error",
+            "signature_length": 0,
+            "turn1_status": status1,
+            "turn2_status": None,
+            "error": str(r1.get("error") or f"Turn 1 HTTP {status1}"),
+        }
+
+    content_blocks = body1.get("content") if isinstance(body1.get("content"), list) else []
+    thinking_blocks = [b for b in content_blocks if isinstance(b, dict) and b.get("type") == "thinking"]
+    sig = str((thinking_blocks[0].get("signature") if thinking_blocks else "") or "")
+    if not thinking_blocks or len(sig) < 64:
+        return {
+            "model": model,
+            "ok": False,
+            "signature_verdict": "missing_thinking_signature",
+            "signature_length": len(sig),
+            "turn1_status": status1,
+            "turn2_status": None,
+            "error": f"Turn 1 missing valid thinking.signature (len={len(sig)}, expected >= 64)",
+        }
+
+    tampered_blocks = []
+    mutated = False
+    for blk in content_blocks:
+        if isinstance(blk, dict) and blk.get("type") == "thinking" and not mutated:
+            blk_copy = dict(blk)
+            blk_copy["signature"] = flip_signature_byte(sig)
+            tampered_blocks.append(blk_copy)
+            mutated = True
+        elif isinstance(blk, dict):
+            tampered_blocks.append(dict(blk))
+
+    turn2_messages = [
+        q1,
+        {"role": "assistant", "content": tampered_blocks},
+        {"role": "user", "content": "Add 19 to the previous result and reply with only the integer."},
+    ]
+    path2, headers2, raw2 = build_signature_verify_request(
+        base_url, model, turn2_messages, budget_tokens, max_tokens, key
+    )
+    if requester is not None:
+        r2 = requester(2, path2, headers2, json.loads(raw2.decode()))
+    else:
+        r2 = _post_json_probe(base_url, path2, headers2, raw2, timeout, insecure)
+
+    status2 = int(r2.get("status", 0))
+    if status2 == 400:
+        return {
+            "model": model,
+            "ok": True,
+            "signature_verdict": "verified_cryptographic_signature",
+            "signature_length": len(sig),
+            "turn1_status": status1,
+            "turn2_status": status2,
+            "error": "",
+        }
+    if 200 <= status2 < 300:
+        return {
+            "model": model,
+            "ok": False,
+            "signature_verdict": "suspect_stripped_thinking_proxy",
+            "signature_length": len(sig),
+            "turn1_status": status1,
+            "turn2_status": status2,
+            "error": "Turn 2 accepted tampered thinking.signature with HTTP 200 (proxy stripped signature)",
+        }
+    return {
+        "model": model,
+        "ok": False,
+        "signature_verdict": f"unexpected_turn2_http_{status2}",
+        "signature_length": len(sig),
+        "turn1_status": status1,
+        "turn2_status": status2,
+        "error": str(r2.get("error") or f"Expected Turn 2 HTTP 400 rejection, got HTTP {status2}"),
+    }
+
+
+def build_schema_verify_request(
+    api: str,
+    base_url: str,
+    model: str,
+    max_tokens: int,
+    key: str,
+):
+    """Build (endpoint_api, path, headers, raw_body) for strict JSON Schema verification."""
+    u = urlparse(base_url)
+    url_prefix = u.path.rstrip("/")
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "Authorization": f"Bearer {key}",
+        "User-Agent": f"llm-latency/{__version__}",
+    }
+    probe_prompt = (
+        "Extract deployment metadata as JSON: service is 'edge-gateway', HTTP port is 8443, "
+        "no coupon code was used (set null), TLS is enabled, and fallback region is null."
+    )
+    if api == "responses":
+        path = url_prefix + ("/responses" if url_prefix.endswith("/v1") else "/v1/responses")
+        body = {
+            "model": model,
+            "input": probe_prompt,
+            "max_output_tokens": max(128, max_tokens),
+            "stream": False,
+            "text": {
+                "format": {
+                    "type": "json_schema",
+                    "name": "gateway_audit_record",
+                    "strict": True,
+                    "schema": STRICT_PROBE_SCHEMA,
+                }
+            },
+        }
+        return "responses", path, headers, json.dumps(body).encode()
+
+    path = url_prefix + ("/chat/completions" if url_prefix.endswith("/v1") else "/v1/chat/completions")
+    body = {
+        "model": model,
+        "max_completion_tokens": max(128, max_tokens),
+        "stream": False,
+        "messages": [{"role": "user", "content": probe_prompt}],
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "gateway_audit_record",
+                "strict": True,
+                "schema": STRICT_PROBE_SCHEMA,
+            },
+        },
+    }
+    return "openai", path, headers, json.dumps(body).encode()
+
+
+def extract_schema_response_text(endpoint_api: str, body: dict) -> str:
+    """Extract raw JSON text string from a /v1/responses or /v1/chat/completions JSON body."""
+    if not isinstance(body, dict):
+        return ""
+    if endpoint_api == "responses":
+        if isinstance(body.get("output_text"), str) and body["output_text"]:
+            return body["output_text"]
+        for item in body.get("output") or []:
+            if not isinstance(item, dict):
+                continue
+            for part in item.get("content") or []:
+                if isinstance(part, dict) and isinstance(part.get("text"), str) and part["text"]:
+                    return part["text"]
+    choices = body.get("choices") or []
+    if choices and isinstance(choices[0], dict):
+        msg = choices[0].get("message") or {}
+        if isinstance(msg.get("content"), str):
+            return msg["content"]
+    return ""
+
+
+def verify_strict_schema(
+    api: str,
+    base_url: str,
+    model: str,
+    key: str,
+    timeout: float = 120.0,
+    max_tokens: int = 256,
+    insecure: bool = False,
+    requester=None,
+) -> dict:
+    """Send a nested strict: true JSON Schema on /v1/responses or /v1/chat/completions and validate output."""
+    endpoint_api, path, headers, raw_body = build_schema_verify_request(
+        api, base_url, model, max_tokens, key
+    )
+    if requester is not None:
+        resp = requester(path, headers, json.loads(raw_body.decode()))
+    else:
+        resp = _post_json_probe(base_url, path, headers, raw_body, timeout, insecure)
+
+    status = int(resp.get("status", 0))
+    total_s = resp.get("total_s")
+    latency_s = None if total_s is None else round(float(total_s), 3)
+    if status // 100 != 2:
+        return {
+            "model": model,
+            "api": endpoint_api,
+            "path": path,
+            "ok": False,
+            "status": status,
+            "schema_verdict": "http_error",
+            "latency_s": latency_s,
+            "parsed_output": None,
+            "error": str(resp.get("error") or f"HTTP {status}"),
+        }
+
+    body_obj = resp.get("body") if isinstance(resp.get("body"), dict) else {}
+    raw_content = extract_schema_response_text(endpoint_api, body_obj).strip()
+    if not raw_content or raw_content.startswith("```"):
+        return {
+            "model": model,
+            "api": endpoint_api,
+            "path": path,
+            "ok": False,
+            "status": status,
+            "schema_verdict": "markdown_fenced_or_invalid_json",
+            "latency_s": latency_s,
+            "parsed_output": None,
+            "error": "Output was empty or wrapped in Markdown code fences instead of pure strict JSON",
+        }
+
+    try:
+        parsed_json = json.loads(raw_content)
+    except ValueError as exc:
+        return {
+            "model": model,
+            "api": endpoint_api,
+            "path": path,
+            "ok": False,
+            "status": status,
+            "schema_verdict": "markdown_fenced_or_invalid_json",
+            "latency_s": latency_s,
+            "parsed_output": None,
+            "error": f"Invalid JSON output: {exc}",
+        }
+
+    valid, reason = validate_against_strict_schema(parsed_json, STRICT_PROBE_SCHEMA)
+    if not valid:
+        return {
+            "model": model,
+            "api": endpoint_api,
+            "path": path,
+            "ok": False,
+            "status": status,
+            "schema_verdict": "schema_constraint_violation",
+            "latency_s": latency_s,
+            "parsed_output": parsed_json,
+            "error": reason,
+        }
+
+    return {
+        "model": model,
+        "api": endpoint_api,
+        "path": path,
+        "ok": True,
+        "status": status,
+        "schema_verdict": "verified_strict_schema",
+        "latency_s": latency_s,
+        "parsed_output": parsed_json,
+        "error": "",
+    }
+
+
+def print_signature_verifications(verifications: list[dict], out=None, markdown: bool = False):
+    if out is None:
+        out = sys.stdout
+    if markdown:
+        print("\n| Model | Signature Verdict | Sig Length | Turn 1 HTTP | Turn 2 (1-Byte Flip) HTTP |", file=out)
+        print("| --- | --- | ---: | ---: | ---: |", file=out)
+        for v in verifications:
+            print(
+                f"| `{v['model']}` | `{v['signature_verdict']}` | {v['signature_length']} | "
+                f"{fmt(v['turn1_status'])} | {fmt(v['turn2_status'])} |",
+                file=out,
+            )
+        return
+    print("\nAnthropic thinking.signature cryptographic verification (Turn 1 sig >=64 -> Turn 2 1-byte flip HTTP 400):", file=out)
+    for v in verifications:
+        extra = f" | error={v['error']}" if v.get("error") else ""
+        print(
+            f"  {v['model']}: verdict={v['signature_verdict']} | sig_len={v['signature_length']} | "
+            f"turn1_http={fmt(v['turn1_status'])} -> turn2_http={fmt(v['turn2_status'])}{extra}",
+            file=out,
+        )
+
+
+def print_schema_verifications(verifications: list[dict], out=None, markdown: bool = False):
+    if out is None:
+        out = sys.stdout
+    if markdown:
+        print("\n| Model | Endpoint | Schema Verdict | HTTP | Latency |", file=out)
+        print("| --- | --- | --- | ---: | ---: |", file=out)
+        for v in verifications:
+            print(
+                f"| `{v['model']}` | `{v['path']}` | `{v['schema_verdict']}` | "
+                f"{fmt(v['status'])} | {fmt(v['latency_s'], 's')} |",
+                file=out,
+            )
+        return
+    print("\nStrict JSON Schema enforcement verification (nested additionalProperties:false + nullable union):", file=out)
+    for v in verifications:
+        extra = f" | error={v['error']}" if v.get("error") else ""
+        print(
+            f"  {v['model']} ({v['path']}): verdict={v['schema_verdict']} | "
+            f"http={fmt(v['status'])} | latency={fmt(v['latency_s'], 's')}{extra}",
+            file=out,
+        )
+
+
+def format_full_audit_scorecard(
+    models: list[str],
+    summaries: list[dict],
+    cache_verifications: Optional[list[dict]],
+    schema_verifications: Optional[list[dict]],
+    signature_verifications: Optional[list[dict]],
+) -> str:
+    """Render a GFM Markdown 5-Probe Gateway Authenticity Scorecard across audited models."""
+    sum_by_m = {s["model"]: s for s in (summaries or [])}
+    cache_by_m = {c["model"]: c for c in (cache_verifications or [])}
+    schema_by_m = {sc["model"]: sc for sc in (schema_verifications or [])}
+    sig_by_m = {sg["model"]: sg for sg in (signature_verifications or [])}
+
+    lines = [
+        "",
+        "### 5-Probe Gateway Authenticity Scorecard (`llm-latency v0.5.0`)",
+        "",
+        "| Model | 1. TTFT & Usage | 2. Fake-Stream SSE | 3. Stateful Cache (`0.1x`) | 4. Strict JSON Schema | 5. `thinking.signature` |",
+        "| --- | --- | --- | --- | --- | --- |",
+    ]
+    for m in models:
+        s = sum_by_m.get(m)
+        if s:
+            ok_rate = s.get("success_rate")
+            usage_tag = "est" if s.get("tokens_estimated") else "exact"
+            p1 = (
+                f"{'PASS' if ok_rate == 100.0 else 'FAIL'} "
+                f"(`p50={fmt(s.get('ttft_p50_s'), 's')}`, `p95={fmt(s.get('ttft_p95_s'), 's')}`, `{usage_tag}`)"
+            )
+            sv = s.get("stream_verdict") or "-"
+            p2 = f"{'PASS' if sv == 'genuine_sse' else 'FAIL'} (`{sv}`)"
+        else:
+            p1 = "SKIP (`-n 0`)"
+            p2 = "SKIP (`-n 0`)"
+
+        c = cache_by_m.get(m)
+        if c:
+            cv = c.get("cache_verdict")
+            p3 = (
+                f"{'PASS' if cv == 'verified_stateful_cache' else 'WARN'} "
+                f"(`{cv}`, `{c.get('cached_tokens', 0)} tok`)"
+            )
+        else:
+            p3 = "SKIP"
+
+        sc = schema_by_m.get(m)
+        if sc:
+            p4 = f"{'PASS' if sc.get('ok') else 'FAIL'} (`{sc.get('schema_verdict')}`)"
+        else:
+            p4 = "SKIP"
+
+        sg = sig_by_m.get(m)
+        if sg:
+            p5 = f"{'PASS' if sg.get('ok') else 'FAIL'} (`{sg.get('signature_verdict')}`)"
+        else:
+            p5 = "N/A (`--api anthropic`)"
+
+        lines.append(f"| `{m}` | {p1} | {p2} | {p3} | {p4} | {p5} |")
     return "\n".join(lines)
 
 
@@ -910,8 +1447,14 @@ def main(argv=None):
                    help="report SSE inter-chunk gap p50, <5ms burst ratio, and buffered fake-stream verdict")
     p.add_argument("--verify-cache", action="store_true",
                    help="run a 2-turn ~2,400-token nonced prefix probe to verify stateful prompt cache counters and TTFT speedup")
+    p.add_argument("--verify-signature", action="store_true",
+                   help="run a 2-turn Anthropic /v1/messages extended-thinking signature probe (Turn 2 flips 1 byte and expects HTTP 400)")
+    p.add_argument("--verify-schema", action="store_true",
+                   help="send a nested strict:true JSON Schema (additionalProperties:false + nullable union) and verify strict JSON output")
+    p.add_argument("--full-audit", action="store_true",
+                   help="run 5-probe gateway audit: TTFT/usage + --detect-fake-stream + --verify-cache + --verify-schema (+ --verify-signature on anthropic)")
     p.add_argument("--markdown", action="store_true",
-                   help="render results as a copy-pasteable GitHub-Flavored Markdown table")
+                   help="render results as a copy-pasteable GitHub-Flavored Markdown table / 5-probe scorecard")
     p.add_argument("--compare-baseline", nargs="?", const=DEFAULT_BASELINE_URL, default=None, metavar="URL",
                    help=f"compare against CC BY 4.0 production baseline JSON (default: {DEFAULT_BASELINE_URL})")
     p.add_argument("--insecure", action="store_true", help="skip TLS verification (local testing only)")
@@ -921,8 +1464,15 @@ def main(argv=None):
     a = p.parse_args(argv)
     if not a.api_key:
         p.error("no API key: pass --api-key or set LLM_API_KEY")
-    if a.requests < 0 or (a.requests == 0 and not a.verify_cache):
-        p.error("-n/--requests must be >= 1 (or 0 when used with --verify-cache)")
+    if a.full_audit:
+        a.detect_fake_stream = True
+        a.verify_cache = True
+        a.verify_schema = True
+        if a.api == "anthropic":
+            a.verify_signature = True
+    has_probe = a.verify_cache or a.verify_signature or a.verify_schema or a.full_audit
+    if a.requests < 0 or (a.requests == 0 and not has_probe):
+        p.error("-n/--requests must be >= 1 (or 0 when used with --verify-cache/--verify-signature/--verify-schema/--full-audit)")
     if a.prompt_file:
         with open(a.prompt_file, encoding="utf-8") as pf:
             prompt = pf.read()
@@ -963,6 +1513,49 @@ def main(argv=None):
         ]
         print_cache_verifications(cache_verifications, markdown=a.markdown)
 
+    signature_verifications = None
+    if a.verify_signature:
+        signature_verifications = [
+            verify_thinking_signature(
+                a.base_url,
+                model,
+                a.api_key,
+                timeout=a.timeout,
+                budget_tokens=1024,
+                max_tokens=max(1536, a.max_tokens),
+                insecure=a.insecure,
+            )
+            for model in a.model
+        ]
+        print_signature_verifications(signature_verifications, markdown=a.markdown)
+
+    schema_verifications = None
+    if a.verify_schema:
+        schema_verifications = [
+            verify_strict_schema(
+                a.api,
+                a.base_url,
+                model,
+                a.api_key,
+                timeout=a.timeout,
+                max_tokens=max(128, min(512, a.max_tokens)),
+                insecure=a.insecure,
+            )
+            for model in a.model
+        ]
+        print_schema_verifications(schema_verifications, markdown=a.markdown)
+
+    full_audit_scorecard_md = None
+    if a.full_audit:
+        full_audit_scorecard_md = format_full_audit_scorecard(
+            a.model,
+            summaries,
+            cache_verifications,
+            schema_verifications,
+            signature_verifications,
+        )
+        print(full_audit_scorecard_md)
+
     comparisons = None
     if a.compare_baseline and summaries:
         try:
@@ -985,6 +1578,12 @@ def main(argv=None):
             payload["baseline_comparisons"] = comparisons
         if cache_verifications is not None:
             payload["cache_verifications"] = cache_verifications
+        if signature_verifications is not None:
+            payload["signature_verifications"] = signature_verifications
+        if schema_verifications is not None:
+            payload["schema_verifications"] = schema_verifications
+        if full_audit_scorecard_md is not None:
+            payload["full_audit_scorecard_markdown"] = full_audit_scorecard_md
         with open(a.json, "w", encoding="utf-8") as f:
             json.dump(payload, f, indent=1)
     if a.csv and everything:
@@ -994,7 +1593,9 @@ def main(argv=None):
             w.writerows(asdict(r) for r in everything)
     bench_ok = all(s["success_rate"] == 100.0 for s in summaries) if summaries else True
     cache_ok = all(c["ok"] for c in cache_verifications) if cache_verifications else True
-    return 0 if (bench_ok and cache_ok) else 1
+    sig_ok = all(sg["ok"] for sg in signature_verifications) if signature_verifications else True
+    schema_ok = all(sc["ok"] for sc in schema_verifications) if schema_verifications else True
+    return 0 if (bench_ok and cache_ok and sig_ok and schema_ok) else 1
 
 
 if __name__ == "__main__":

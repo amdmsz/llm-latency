@@ -92,6 +92,80 @@ class Mock(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(b'{"error":{"message":"upstream exploded"}}')
             return
+
+        # Non-streaming JSON probes (--verify-signature on /v1/messages, --verify-schema on /responses or /chat/completions)
+        if not body.get("stream", False):
+            valid_sig = "EqQBCgIYAhIMCryptographicAnthropicSignatureBlockForTwoTurnAudit0123456789abcdefXYZ"
+            if self.path.endswith("/messages") and isinstance(body.get("thinking"), dict):
+                msgs = body.get("messages") or []
+                if len(msgs) >= 3 and model != "stripped-sig-proxy":
+                    asst_blocks = msgs[1].get("content") if isinstance(msgs[1], dict) else []
+                    sent_sig = ""
+                    if isinstance(asst_blocks, list):
+                        for blk in asst_blocks:
+                            if isinstance(blk, dict) and blk.get("type") == "thinking":
+                                sent_sig = str(blk.get("signature") or "")
+                                break
+                    if sent_sig != valid_sig:
+                        err_payload = json.dumps({
+                            "type": "error",
+                            "error": {"type": "invalid_request_error", "message": "Invalid signature in thinking block"},
+                        }).encode()
+                        self.send_response(400)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(err_payload)))
+                        self.end_headers()
+                        self.wfile.write(err_payload)
+                        return
+                sig_out = "" if model == "nosig-proxy" else valid_sig
+                resp_payload = json.dumps({
+                    "id": "msg_sig_1",
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [
+                        {"type": "thinking", "thinking": "37 * 43 = 1591", "signature": sig_out},
+                        {"type": "text", "text": "1591"},
+                    ],
+                    "usage": {"input_tokens": 28, "output_tokens": 64},
+                }).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(resp_payload)))
+                self.end_headers()
+                self.wfile.write(resp_payload)
+                return
+
+            schema_obj = {
+                "service": "edge-gateway",
+                "http_port": 8443,
+                "coupon_code": None,
+                "routing": {"tls_enabled": True, "fallback_region": None},
+            }
+            if model == "leaky-schema-proxy":
+                schema_obj["unexpected_extra"] = "bad"
+            schema_txt = json.dumps(schema_obj)
+            if model == "fenced-schema-proxy":
+                schema_txt = f"```json\n{schema_txt}\n```"
+            if self.path.endswith("/responses"):
+                resp_payload = json.dumps({
+                    "id": "resp_schema_1",
+                    "output_text": schema_txt,
+                    "output": [{"type": "message", "content": [{"type": "output_text", "text": schema_txt}]}],
+                    "usage": {"input_tokens": 60, "output_tokens": 32},
+                }).encode()
+            else:
+                resp_payload = json.dumps({
+                    "id": "chatcmpl_schema_1",
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": schema_txt}}],
+                    "usage": {"prompt_tokens": 60, "completion_tokens": 32},
+                }).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(resp_payload)))
+            self.end_headers()
+            self.wfile.write(resp_payload)
+            return
+
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
@@ -199,12 +273,24 @@ class Mock(BaseHTTPRequestHandler):
 class PureOfflineUnitTests(unittest.TestCase):
     """Pure offline unit tests requiring zero loopback sockets."""
 
-    def test_version_is_0_4_1(self):
-        self.assertEqual(L.__version__, "0.4.1")
+    def test_version_is_0_5_0(self):
+        self.assertEqual(L.__version__, "0.5.0")
         root_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         with open(os.path.join(root_dir, "pyproject.toml"), encoding="utf-8") as fh:
             pyproject_txt = fh.read()
-        self.assertIn('version = "0.4.1"', pyproject_txt)
+        self.assertIn('version = "0.5.0"', pyproject_txt)
+        for kw in (
+            "ttft",
+            "llm-benchmark",
+            "fake-streaming",
+            "prompt-caching",
+            "thinking-signature",
+            "llm-gateway",
+            "openai-responses",
+            "anthropic-messages",
+            "model-verification",
+        ):
+            self.assertIn(f'"{kw}"', pyproject_txt)
         wf_path = os.path.join(root_dir, ".github", "workflows", "publish-pypi.yml")
         self.assertTrue(os.path.isfile(wf_path))
         with open(wf_path, encoding="utf-8") as fh:
@@ -344,6 +430,167 @@ class PureOfflineUnitTests(unittest.TestCase):
         self.assertEqual(res_nocache["cache_verdict"], "no_cache_counter")
         self.assertEqual(res_nocache["cached_tokens"], 0)
 
+    def test_verify_thinking_signature_offline_authentic_and_stripped_proxy(self):
+        orig_sig = "EqQBCgIYAhIMAuthenticAnthropicCryptographicThinkingSignatureBlock0123456789abcdef"
+        seen = []
+
+        def authentic_requester(turn_idx, path, headers, body):
+            seen.append((turn_idx, path, headers, body))
+            if turn_idx == 1:
+                return {
+                    "status": 200,
+                    "body": {
+                        "content": [
+                            {"type": "thinking", "thinking": "37*43=1591", "signature": orig_sig},
+                            {"type": "text", "text": "1591"},
+                        ]
+                    },
+                }
+            # Turn 2 must have 1 byte flipped in signature
+            asst_sig = body["messages"][1]["content"][0]["signature"]
+            self.assertNotEqual(asst_sig, orig_sig)
+            self.assertEqual(len(asst_sig), len(orig_sig))
+            diffs = sum(1 for a, b in zip(asst_sig, orig_sig) if a != b)
+            self.assertEqual(diffs, 1)
+            return {"status": 400, "body": {"type": "error"}, "error": "Invalid signature in thinking block"}
+
+        res_ok = L.verify_thinking_signature(
+            "https://api.anthropic.com",
+            "claude-opus-5-5",
+            "sk-offline",
+            requester=authentic_requester,
+        )
+        self.assertEqual(len(seen), 2)
+        self.assertEqual(seen[0][1], "/v1/messages")
+        self.assertEqual(seen[0][3]["thinking"], {"type": "enabled", "budget_tokens": 1024})
+        self.assertTrue(res_ok["ok"])
+        self.assertEqual(res_ok["signature_verdict"], "verified_cryptographic_signature")
+        self.assertEqual(res_ok["signature_length"], len(orig_sig))
+        self.assertEqual(res_ok["turn1_status"], 200)
+        self.assertEqual(res_ok["turn2_status"], 400)
+
+        # Proxy that strips thinking.signature on Turn 2 and returns HTTP 200
+        def stripped_proxy_requester(turn_idx, path, headers, body):
+            if turn_idx == 1:
+                return {
+                    "status": 200,
+                    "body": {"content": [{"type": "thinking", "thinking": "...", "signature": orig_sig}]},
+                }
+            return {"status": 200, "body": {"content": [{"type": "text", "text": "1610"}]}}
+
+        res_strip = L.verify_thinking_signature(
+            "https://proxy.example.com",
+            "claude-opus-5-5",
+            "sk-offline",
+            requester=stripped_proxy_requester,
+        )
+        self.assertFalse(res_strip["ok"])
+        self.assertEqual(res_strip["signature_verdict"], "suspect_stripped_thinking_proxy")
+        self.assertEqual(res_strip["turn2_status"], 200)
+
+        # Proxy missing thinking.signature on Turn 1
+        res_missing = L.verify_thinking_signature(
+            "https://proxy.example.com",
+            "claude-opus-5-5",
+            "sk-offline",
+            requester=lambda t, p, h, b: {"status": 200, "body": {"content": [{"type": "text", "text": "1591"}]}},
+        )
+        self.assertFalse(res_missing["ok"])
+        self.assertEqual(res_missing["signature_verdict"], "missing_thinking_signature")
+
+    def test_verify_strict_schema_offline_valid_fenced_and_violation(self):
+        valid_payload = json.dumps({
+            "service": "edge-gateway",
+            "http_port": 8443,
+            "coupon_code": None,
+            "routing": {"tls_enabled": True, "fallback_region": None},
+        })
+
+        # 1) Valid /v1/responses strict schema enforcement
+        res_resp = L.verify_strict_schema(
+            "responses",
+            "https://api.openai.com/v1",
+            "gpt-6.2-sol",
+            "sk-offline",
+            requester=lambda p, h, b: {
+                "status": 200,
+                "total_s": 0.42,
+                "body": {"output_text": valid_payload},
+            },
+        )
+        self.assertTrue(res_resp["ok"])
+        self.assertEqual(res_resp["path"], "/v1/responses")
+        self.assertEqual(res_resp["schema_verdict"], "verified_strict_schema")
+        self.assertIsNone(res_resp["parsed_output"]["coupon_code"])
+
+        # 2) Markdown code-fence wrapper rejected
+        res_fenced = L.verify_strict_schema(
+            "openai",
+            "https://api.openai.com/v1",
+            "gpt-6.2-sol",
+            "sk-offline",
+            requester=lambda p, h, b: {
+                "status": 200,
+                "total_s": 0.50,
+                "body": {"choices": [{"message": {"content": f"```json\n{valid_payload}\n```"}}]},
+            },
+        )
+        self.assertFalse(res_fenced["ok"])
+        self.assertEqual(res_fenced["schema_verdict"], "markdown_fenced_or_invalid_json")
+
+        # 3) Schema violation: extra property or bool masquerading as int
+        bad_payload = json.dumps({
+            "service": "edge-gateway",
+            "http_port": True,
+            "coupon_code": "PROMO",
+            "routing": {"tls_enabled": True, "fallback_region": "eu-west"},
+        })
+        res_bad = L.verify_strict_schema(
+            "openai",
+            "https://api.openai.com/v1",
+            "gpt-6.2-sol",
+            "sk-offline",
+            requester=lambda p, h, b: {
+                "status": 200,
+                "total_s": 0.31,
+                "body": {"choices": [{"message": {"content": bad_payload}}]},
+            },
+        )
+        self.assertFalse(res_bad["ok"])
+        self.assertEqual(res_bad["schema_verdict"], "schema_constraint_violation")
+
+    def test_format_full_audit_scorecard_markdown(self):
+        md = L.format_full_audit_scorecard(
+            models=["claude-opus-5-5"],
+            summaries=[{
+                "model": "claude-opus-5-5",
+                "success_rate": 100.0,
+                "ttft_p50_s": 1.82,
+                "ttft_p95_s": 4.91,
+                "tokens_estimated": False,
+                "stream_verdict": "genuine_sse",
+            }],
+            cache_verifications=[{
+                "model": "claude-opus-5-5",
+                "cache_verdict": "verified_stateful_cache",
+                "cached_tokens": 2410,
+            }],
+            schema_verifications=[{
+                "model": "claude-opus-5-5",
+                "ok": True,
+                "schema_verdict": "verified_strict_schema",
+            }],
+            signature_verifications=[{
+                "model": "claude-opus-5-5",
+                "ok": True,
+                "signature_verdict": "verified_cryptographic_signature",
+            }],
+        )
+        self.assertIn("### 5-Probe Gateway Authenticity Scorecard (`llm-latency v0.5.0`)", md)
+        self.assertIn("`verified_cryptographic_signature`", md)
+        self.assertIn("`verified_strict_schema`", md)
+        self.assertIn("`verified_stateful_cache`", md)
+
 
 class LatencyTests(unittest.TestCase):
     @classmethod
@@ -368,8 +615,8 @@ class LatencyTests(unittest.TestCase):
     def req(self, model, api="openai", base=None, **kw):
         return L.one_request(api, base or self.base + "/v1", model, "hi", 64, "sk-test", 10, kw.get("reasoning", False))
 
-    def test_version_is_0_4_1_loopback(self):
-        self.assertEqual(L.__version__, "0.4.1")
+    def test_version_is_0_5_0_loopback(self):
+        self.assertEqual(L.__version__, "0.5.0")
 
     def test_openai_stream_is_timed(self):
         r = self.req("m")
@@ -696,6 +943,89 @@ class LatencyTests(unittest.TestCase):
                 saved = json.load(fh)
             self.assertEqual(saved["cache_verifications"][0]["cache_verdict"], "verified_stateful_cache")
             self.assertEqual(saved["cache_verifications"][0]["cached_tokens"], 2410)
+        finally:
+            if os.path.exists(json_path):
+                os.remove(json_path)
+
+    def test_full_audit_5_probe_anthropic_and_tamper_detection_end_to_end(self):
+        with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tf:
+            json_path = tf.name
+        try:
+            audit_out = io.StringIO()
+            with redirect_stdout(audit_out):
+                rc = L.main(
+                    [
+                        "--api",
+                        "anthropic",
+                        "--base-url",
+                        self.base,
+                        "--model",
+                        "claude-opus-5-5",
+                        "--api-key",
+                        "sk-test",
+                        "-n",
+                        "2",
+                        "--warmup",
+                        "0",
+                        "--full-audit",
+                        "--markdown",
+                        "--json",
+                        json_path,
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            rendered = audit_out.getvalue()
+            self.assertIn("### 5-Probe Gateway Authenticity Scorecard (`llm-latency v0.5.0`)", rendered)
+            self.assertIn("`verified_cryptographic_signature`", rendered)
+            self.assertIn("`verified_strict_schema`", rendered)
+            self.assertIn("`verified_stateful_cache`", rendered)
+            self.assertIn("`genuine_sse`", rendered)
+            with open(json_path, encoding="utf-8") as fh:
+                saved = json.load(fh)
+            self.assertTrue(saved["signature_verifications"][0]["ok"])
+            self.assertEqual(saved["signature_verifications"][0]["turn2_status"], 400)
+            self.assertTrue(saved["schema_verifications"][0]["ok"])
+
+            # Failing proxies return non-zero exit code on -n 0 probe-only checks
+            err_out = io.StringIO()
+            with redirect_stdout(err_out):
+                rc_strip = L.main(
+                    [
+                        "--api",
+                        "anthropic",
+                        "--base-url",
+                        self.base,
+                        "--model",
+                        "stripped-sig-proxy",
+                        "--api-key",
+                        "sk-test",
+                        "-n",
+                        "0",
+                        "--verify-signature",
+                    ]
+                )
+            self.assertEqual(rc_strip, 1)
+            self.assertIn("suspect_stripped_thinking_proxy", err_out.getvalue())
+
+            err_schema = io.StringIO()
+            with redirect_stdout(err_schema):
+                rc_fenced = L.main(
+                    [
+                        "--api",
+                        "responses",
+                        "--base-url",
+                        self.base + "/v1",
+                        "--model",
+                        "fenced-schema-proxy",
+                        "--api-key",
+                        "sk-test",
+                        "-n",
+                        "0",
+                        "--verify-schema",
+                    ]
+                )
+            self.assertEqual(rc_fenced, 1)
+            self.assertIn("markdown_fenced_or_invalid_json", err_schema.getvalue())
         finally:
             if os.path.exists(json_path):
                 os.remove(json_path)

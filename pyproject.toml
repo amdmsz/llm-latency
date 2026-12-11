@@ -4,13 +4,26 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "llm-latency"
-version = "0.4.1"
-description = "Zero-dependency CLI to measure streaming LLM API TTFT p50/p95, total latency, tok/s, SSE fake-stream proxy cadence, stateful prompt-cache verification (--verify-cache), GFM Markdown benchmark tables (--markdown), and production baseline deltas across OpenAI Chat/Responses and Anthropic Messages endpoints."
+version = "0.5.0"
+description = "Zero-dependency 5-probe LLM API gateway verifier & streaming benchmark CLI: measure TTFT p50/p95, tok/s, fake-streaming SSE proxy cadence (--detect-fake-stream), stateful 0.1x prompt caching (--verify-cache), Anthropic thinking.signature tamper rejection (--verify-signature), strict JSON Schema enforcement (--verify-schema), and full GFM scorecards (--full-audit --markdown)."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.9"
 authors = [{name = "amdmsz"}]
-keywords = ["llm", "latency", "ttft", "benchmark", "openai", "responses-api", "anthropic", "streaming", "sse"]
+keywords = [
+  "ttft",
+  "llm-benchmark",
+  "fake-streaming",
+  "prompt-caching",
+  "thinking-signature",
+  "llm-gateway",
+  "openai-responses",
+  "anthropic-messages",
+  "model-verification",
+  "structured-outputs",
+  "sse",
+  "latency",
+]
 dependencies = []
 
 [project.urls]

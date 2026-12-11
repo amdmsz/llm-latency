@@ -1,175 +1,192 @@
-# llm-latency (`v0.4.1`)
+# llm-latency: LLM API Streaming TTFT p50/p95 Benchmark, Fake-Streaming Proxy Detector & 5-Probe Gateway Verifier
 
-Measure time to first token, total latency, output speed, SSE inter-chunk cadence (fake-stream proxy detection), stateful prompt-cache counters (`--verify-cache`), copy-pasteable GitHub-Flavored Markdown tables (`--markdown`), and production baseline deltas of any OpenAI Chat Completions (`/v1/chat/completions`), OpenAI Responses (`/v1/responses`), or Anthropic-native (`/v1/messages`) streaming endpoint — from where your code actually runs.
+> **Key Takeaways (Verified December 2026)**
+> - **Zero external dependencies (`v0.5.0`)**: Single-file Python 3.9+ standard-library CLI (`http.client`, `ssl`, `time.perf_counter`, `json`) benchmarking **3** native wire protocols — Anthropic Messages (`/v1/messages`), OpenAI Responses (`/v1/responses`), and OpenAI Chat Completions (`/v1/chat/completions`).
+> - **5 deterministic gateway probes (`--full-audit`)**: Audits **(1)** streaming `TTFT p50/p95` & `usage` token accounting, **(2)** sub-`5 ms` SSE inter-chunk burst cadence (`--detect-fake-stream`), **(3)** 2-turn `~2,400`-token stateful `0.1x` prompt cache hits (`--verify-cache`), **(4)** nested `strict: true` JSON Schema enforcement (`--verify-schema`), and **(5)** 2-turn cryptographic `thinking.signature` 1-byte tamper rejection (`--verify-signature`).
+> - **Fake-streaming proxy detection threshold**: Flags buffered synchronous wrappers (`suspect_buffered`) when `k >= 6` chunks follow `TTFT >= 0.80 s`, dump inside an `< 80 ms` delivery window, and exhibit **`>= 0.80` sub-`5.0 ms` burst ratio** (versus `14–60 ms` natural autoregressive GPU frame spacing).
+> - **Cryptographic `thinking.signature` tamper gate**: Requests `budget_tokens: 1024` on `/v1/messages`, verifies Turn 1 `signature` length **`>= 64` bytes**, flips **1 byte** on Turn 2, and asserts upstream returns **HTTP `400`** rejection rather than HTTP `200` from a thinking-stripping translation proxy.
+> - **Production tail-latency baseline (`55` active models, `>= 500` calls/model, week `2026-11-30 → 2026-12-06`)**: Live CC BY 4.0 telemetry shows `claude-opus-5-5` at **`1.86 s` TTFT p50 / `5.17 s` p95** (`2.8x` tail, `133.5 tok/s`), `gpt-6.2-sol` at **`4.30 s` p50 / `19.59 s` p95** (`4.6x` tail), `gemini-4-neon` at **`6.55 s` p50 / `25.88 s` p95**, and `gemini-4-carbon` at **`14.21 s` p50 / `70.37 s` p95**.
 
-One file, standard library only, Python 3.9+. Run directly or zero-clone via `uvx`:
+Run zero-clone via `uvx` or execute `llm_latency.py` directly with `python3` from the exact container, VPC, or CI runner where your production code runs:
 
 ```bash
 export LLM_API_KEY=sk-...
-uvx --from git+https://github.com/amdmsz/llm-latency llm-latency \
-  --base-url https://api.openai.com/v1 --model gpt-6.2-sol -n 20
+
+# Complete 5-Probe Gateway Audit + GFM Markdown Scorecard on Anthropic /v1/messages
+uvx --from git+https://github.com/amdmsz/llm-latency@v0.5.0 llm-latency \
+  --api anthropic --base-url https://api.anthropic.com \
+  --model claude-opus-5-5 -n 20 --full-audit --compare-baseline --markdown
+
+# Benchmark OpenAI /v1/responses with fake-stream, cache & strict schema checks
+python3 llm_latency.py --api responses --base-url https://api.openai.com/v1 \
+  --model gpt-6.2-sol -n 20 --full-audit --compare-baseline --markdown
 ```
 
-Or run the single file directly with `python3`:
+Sample `--full-audit --markdown` 5-Probe Gateway Authenticity Scorecard:
 
-```bash
-python3 llm_latency.py --base-url https://api.openai.com/v1 --model gpt-6.2-sol -n 20
+```markdown
+### 5-Probe Gateway Authenticity Scorecard (`llm-latency v0.5.0`)
+
+| Model | 1. TTFT & Usage | 2. Fake-Stream SSE | 3. Stateful Cache (`0.1x`) | 4. Strict JSON Schema | 5. `thinking.signature` |
+| --- | --- | --- | --- | --- | --- |
+| `claude-opus-5-5` | PASS (`p50=1.86s`, `p95=5.17s`, `exact`) | PASS (`genuine_sse`) | PASS (`verified_stateful_cache`, `2418 tok`) | PASS (`verified_strict_schema`) | PASS (`verified_cryptographic_signature`) |
 ```
 
-```
-model        n  success  ttft p50  ttft p95  total p50  total p95  tok/s p50  tok/s basis
------------  -  -------  --------  --------  ---------  ---------  ---------  -----------
-gpt-6.2-sol  20   99.5%   0.612 s   1.904 s    4.310 s    6.722 s       58.3      visible
-```
+---
 
-(The numbers above are illustrative, not a measurement.)
+## Detect Fake-Streaming Buffered SSE Proxies (--detect-fake-stream)
 
-## What's New in `v0.4.1` & `v0.4.0`
+Intermediary relays and unconfigured L7 reverse proxies (`proxy_buffering on;` without `X-Accel-Buffering: no`) frequently accept `"stream": true` and return `Content-Type: text/event-stream`, yet hold the entire completion in memory for `8–30 seconds` before flushing synthetic `data:` lines in a single socket burst. For IDE agents and web clients, this causes multi-second terminal freezes, prematurely trips `30 s` idle-socket read timeouts, and inflates naive `tok/s` calculations.
 
-- **PEP 639 Wheel/Sdist Packaging & PyPI OIDC Trusted Publisher CI (`v0.4.1`)**: Automated GitHub Actions release pipeline (`.github/workflows/publish-pypi.yml`) gating wheel and sdist builds on the 25-test offline + loopback SSE test suite and `twine check`, ready for passwordless PyPI OIDC Trusted Publisher (`uvx` / `pipx`).
-- **Stateful Prompt Cache Verification (`--verify-cache`, `v0.4.0`)**: Executes a 2-turn probe with a deterministic `~2,400`-token synthetic technical specification prefix and a unique per-run nonce (so prior runs never taint Turn 1), attaches `cache_control: {"type": "ephemeral"}` on Anthropic `/v1/messages` (or tests automatic prefix caching on OpenAI `/v1/chat/completions` & `/v1/responses`), extracts `cache_creation_input_tokens` / `cache_read_input_tokens` or `cached_tokens`, and reports `cache_verdict` (`verified_stateful_cache` vs `no_cache_counter`), `cached_tokens`, `turn1_ttft_s`, `turn2_ttft_s`, and `ttft_speedup_x`.
-- **Copy-Pasteable GitHub-Flavored Markdown Output (`--markdown`)**: Renders a clean GFM benchmark table (`Model`, `Success`, `TTFT p50`, `TTFT p95`, `tok/s p50`, plus `Gap p50 / Burst<5ms / Stream Verdict` when `--detect-fake-stream` is active) ready for GitHub PRs, issues, and runbooks.
-- **OpenAI `/v1/responses`, Fake-Stream Detection & Baseline Delta (`v0.3.0`)**: Native `--api responses` streaming, `--detect-fake-stream` (`genuine_sse` vs `suspect_buffered`), and `--compare-baseline` against the weekly CC BY 4.0 46-model production snapshot.
+`llm-latency --detect-fake-stream` records monotonic `time.perf_counter()` arrival timestamps `t_0 .. t_{k-1}` across every content-bearing SSE chunk (`k >= 4`) and computes inter-chunk gaps `Δt_i = (t_i - t_{i-1}) * 1000` ms plus the sub-`5.0 ms` burst ratio:
 
-## Why
-
-Vendor status pages tell you whether an API is up. They do not tell you how long your users wait for the first token from your region, through your proxy, with your prompt — or whether an intermediary proxy buffers the full completion in memory before dumping fake SSE frames at the end. This script answers both with a few dozen real requests, and gives you percentiles instead of one average.
-
-## Usage
-
-Compare several models on an OpenAI Chat Completions endpoint:
-
-```bash
-python3 llm_latency.py --base-url https://api.openai.com/v1 \
-  --model gpt-6.1-sol --model gpt-6-luna -n 30 -c 3
-```
-
-OpenAI Native `/v1/responses` API with fake-stream proxy auditing and production baseline delta:
+| Stream Verdict | Wire Criterion | Root Cause |
+| --- | --- | --- |
+| `genuine_sse` | `k >= 2`, progressive inter-chunk cadence (`14–60 ms` typical GPU decode spacing, burst ratio `< 0.80`) | Direct pass-through SSE token streaming |
+| `suspect_buffered` | `k >= 6`, `ttft >= 0.80 s`, total delivery window `(t_{k-1} - t_0) < 80 ms`, and **`burst_ratio >= 0.80`** | Non-streaming wrapper buffering full upstream response and replaying synthetic SSE lines |
+| `single_chunk` | `k == 1` (entire text arrived in one SSE event) | Coarse chunk aggregation or ultra-short completion |
 
 ```bash
 python3 llm_latency.py --api responses --base-url https://byesu.com/v1 \
-  --model gpt-6.2-sol -n 20 --detect-fake-stream --compare-baseline
+  --model gpt-6.2-sol -n 20 --detect-fake-stream --markdown
 ```
 
-Anthropic Messages API (`/v1/messages`) with stateful prompt-cache verification and GFM Markdown output:
+---
+
+## Verify Anthropic thinking.signature & Catch Silent Model Downgrades (--verify-signature)
+
+Asking a model *"What model are you?"* in chat provides zero cryptographic proof of upstream authenticity: a proxy can inject a hidden system prompt, and genuine frontier weights routinely misstate commercial release tags finalized after training.
+
+On native Anthropic `/v1/messages`, extended-thinking models (`claude-opus-5-5`, `claude-sonnet-5-5`, `claude-fable-5-2`) emit a `thinking` block signed by Anthropic's cluster key (`thinking.signature`). Translation wrappers that convert `/v1/messages` into `/v1/chat/completions` silently strip `thinking.signature`, breaking multi-turn `tool_use -> tool_result` reasoning continuity.
+
+Passing `--verify-signature` runs a deterministic **2-turn cryptographic tamper test** (`-n 0` skips latency loops if you only want the probe):
+
+1. **Turn 1**: Sends `thinking: {"type": "enabled", "budget_tokens": 1024}` on `/v1/messages` and verifies the response includes a `thinking` block with `len(signature) >= 64`.
+2. **Turn 2 (1-Byte Signature Mutation)**: Flips exactly **1 character** inside `thinking.signature` and replays `[user_1, assistant_tampered, user_2]` back to `/v1/messages`:
+   - `verified_cryptographic_signature` (**PASS**): Upstream cryptographically validates the block and rejects the 1-byte tamper with **HTTP `400`**.
+   - `suspect_stripped_thinking_proxy` (**FAIL**, exit code `1`): Proxy strips or ignores `thinking.signature` and returns **HTTP `200`**.
 
 ```bash
 python3 llm_latency.py --api anthropic --base-url https://byesu.com \
-  --model claude-opus-5-5 -n 20 --verify-cache --detect-fake-stream --compare-baseline --markdown
+  --model claude-opus-5-5 -n 0 --verify-signature --markdown
 ```
 
-Any gateway or self-hosted server that speaks one of the three wire formats works the same way: point `--base-url` at it.
+---
 
-Use your own prompt and keep the raw data (per-request cadence metrics and baseline deltas are written to JSON/CSV automatically):
+## Verify Stateful 0.1x Prompt Caching (--verify-cache)
+
+Multi-turn coding agents (Claude Code, Codex CLI, Cursor, Cline, OpenHands) resend a `25,000–80,000`-token static prefix (system prompt + MCP tool schemas + repository map) on every turn. Stateless proxy round-robining, stripped `cache_control` blocks, or injected per-request system headers prevent cache hits and inflate input token spend by `4x–9x` without raising HTTP errors.
+
+Passing `--verify-cache` executes a 2-turn probe using a deterministic `~2,400`-token RFC-style specification prefix scoped to a fresh UUID nonce (safely above the `2,048`-token cache activation threshold without cross-run pollution):
+
+- **Turn 1 (Cache Write)**: Attaches `cache_control: {"type": "ephemeral"}` on `--api anthropic` (or tests automatic prefix caching on `--api responses` / `--api openai`).
+- **Turn 2 (Cache Read)**: Repeats the byte-identical prefix and verifies `cache_read_input_tokens > 0` or `cached_tokens > 0`, reporting `verified_stateful_cache`, `cached_tokens`, `turn1_ttft_s`, `turn2_ttft_s`, and `ttft_speedup_x`.
+- **Engineering Break-Even Caveat**: Because explicit Anthropic cache writes carry a `1.25x` (5-minute TTL) or `2.0x` (1-hour TTL) write multiplier against `0.1x` cached reads, workloads that send only `N = 1` isolated call per TTL window (or mutate timestamps inside the system prefix) pay a `1.25x` to `2.0x` write premium instead of saving tokens. Use explicit `cache_control` only when `>= 2` requests share a byte-identical prefix within the TTL window.
 
 ```bash
-python3 llm_latency.py --base-url https://api.openai.com/v1 --model gpt-6.1-sol \
-  --prompt-file prompt.txt --max-tokens 1024 --json run.json --csv run.csv
+python3 llm_latency.py --api anthropic --base-url https://byesu.com \
+  --model claude-sonnet-5-5 -n 0 --verify-cache --markdown
 ```
 
-| Flag | Default | Meaning |
+---
+
+## Validate Strict JSON Schema Enforcement (--verify-schema)
+
+On `/v1/responses` (`text.format`) and `/v1/chat/completions` (`response_format`), `"strict": true` compiles your JSON Schema into a logit-level constrained decoding grammar rather than a best-effort prompt hint. Low-fidelity wrappers often downgrade `response_format` into a hidden prompt instruction, leaking ```` ```json ```` Markdown fences, omitting nullable keys, or violating `additionalProperties: false`.
+
+`--verify-schema` dispatches a nested `strict: true` schema (`additionalProperties: false` at every object depth, complete `required` arrays, strict integer/boolean typing, and `["string", "null"]` nullable unions) and validates the raw response with zero fence stripping:
+
+- `verified_strict_schema` (**PASS**): Raw output parses cleanly via `json.loads()` and satisfies every nested required key, type constraint, and `null` union.
+- `markdown_fenced_or_invalid_json` / `schema_constraint_violation` (**FAIL**, exit code `1`): Proxy leaked Markdown fences or failed constrained grammar enforcement.
+
+```bash
+python3 llm_latency.py --api responses --base-url https://byesu.com/v1 \
+  --model gpt-6.1-sol -n 0 --verify-schema --markdown
+```
+
+---
+
+## December 2026 Production TTFT p50 vs p95 Baseline Across 20 Flagship Models (CC BY 4.0)
+
+Single-request benchmarks hide heavy tail latency. In a `12`-step agent loop with a `30 s` HTTP read timeout, even a `5%` per-step timeout breach (`TTFT p95 > 30 s`) compounds to `1 - 0.95^12 ≈ 46.0%` end-to-end workflow failure.
+
+The table below is pulled directly from the live **CC BY 4.0** production telemetry feed ([`https://byesu.com/benchmarks/latest.json`](https://byesu.com/benchmarks/latest.json), measurement window `2026-11-30 → 2026-12-06`, updated `2026-12-07 02:20 UTC`, `>= 500` real production requests per model across `55` tracked models; pass `--compare-baseline` to diff your local run against this feed):
+
+| Model | Provider | Success Rate (%) | TTFT `p50` | TTFT `p95` | Tail Ratio (`p95/p50`) | Output `tok/s` |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `claude-opus-5-5` | Anthropic | 99.90 | 1.86s | 5.17s | **2.8x** | 133.5 |
+| `claude-sonnet-5-5` | Anthropic | 99.90 | 1.82s | 5.55s | **3.0x** | 124.1 |
+| `claude-fable-5-2` | Anthropic | 99.63 | 1.88s | 5.07s | **2.7x** | 131.3 |
+| `claude-haiku-5-5` | Anthropic | 98.08 | 1.94s | 5.85s | **3.0x** | 123.4 |
+| `claude-opus-5` | Anthropic | 99.97 | 1.75s | 5.31s | **3.0x** | 119.0 |
+| `claude-sonnet-5` | Anthropic | 99.99 | 1.53s | 4.83s | **3.2x** | 103.5 |
+| `claude-haiku-4-5` | Anthropic | 99.25 | 1.37s | 2.86s | **2.1x** | 105.2 |
+| `gpt-6.2-sol` | OpenAI | 99.39 | 4.30s | 19.59s | **4.6x** | 25.4 |
+| `gpt-6.2-astra` | OpenAI | 99.51 | 3.75s | 17.09s | **4.6x** | 52.3 |
+| `gpt-6.1-sol` | OpenAI | 99.63 | 3.30s | 15.36s | **4.7x** | 45.5 |
+| `gpt-6-sol` | OpenAI | 99.35 | 3.32s | 11.36s | **3.4x** | 58.3 |
+| `gpt-6-astra` | OpenAI | 99.66 | 3.80s | 16.76s | **4.4x** | 42.9 |
+| `gpt-6-luna` | OpenAI | 99.67 | 5.90s | 36.24s | **6.1x** | 49.9 |
+| `gemini-4-neon` | Google | 96.02 | 6.55s | 25.88s | **4.0x** | 114.5 |
+| `gemini-4-hydrogen` | Google | 87.69 | 3.73s | 15.73s | **4.2x** | 93.0 |
+| `gemini-4-carbon` | Google | 89.59 | 14.21s | 70.37s | **5.0x** | 72.5 |
+| `gemini-4-argon` | Google | 54.50 | 11.64s | 68.81s | **5.9x** | 78.8 |
+| `grok-4.7` | xAI | 98.87 | 2.78s | 12.37s | **4.4x** | 64.7 |
+| `deepseek-v4.1-flash` | DeepSeek | 99.44 | 2.50s | 8.86s | **3.5x** | 204.8 |
+| `kimi-k3` | Moonshot AI | 99.45 | 2.51s | 8.99s | **3.6x** | 133.7 |
+
+*(Note: Google automatically reroutes `gemini-4-argon` API traffic to `gemini-4-carbon` starting **December 15, 2026**; latency-sensitive workloads should pin `gemini-4-neon` explicitly.)*
+
+---
+
+## CLI Reference & Output Metrics
+
+| Flag | Default | Description |
 | --- | --- | --- |
-| `--base-url` | required | Up to and including `/v1` for OpenAI-style (`/chat/completions` & `/responses`) endpoints; host root for Anthropic |
-| `--model` | required | Model ID; repeat to compare |
+| `--base-url` | required | Include `/v1` for OpenAI Chat & Responses (`https://api.openai.com/v1`); root origin for Anthropic (`https://api.anthropic.com` or `https://byesu.com`) |
+| `--model` | required | Target model ID; pass multiple `--model` flags to benchmark side-by-side |
 | `--api` | `openai` | `openai` (`/chat/completions`), `responses` (`/responses`), or `anthropic` (`/v1/messages`) |
-| `--api-key` | `$LLM_API_KEY` | Never logged or written to the output files |
-| `-n` | 20 | Measured requests per model |
-| `-c` | 1 | Parallel requests |
-| `--warmup` | 1 | Unmeasured requests first, so connection setup and cold caches do not skew the run |
-| `--max-tokens` | 512 | Output cap per request (`max_completion_tokens`, `max_output_tokens`, or `max_tokens`) |
-| `--timeout` | 120 | Socket timeout in seconds |
-| `--count-reasoning` | off | Treat streamed reasoning/thinking text as the first token |
-| `--detect-fake-stream` | off | Add `gap p50`, `burst<5ms`, and `stream` verdict columns to detect buffered fake-SSE proxies |
-| `--verify-cache` | off | Run a 2-turn `~2,400`-token nonced prefix probe to verify `cache_read_input_tokens` / `cached_tokens` and `ttft_speedup_x` |
-| `--markdown` | off | Render results as a copy-pasteable GitHub-Flavored Markdown table |
-| `--compare-baseline [URL]` | off | Compare `ttft p50`, `ttft p95`, and `tok/s` against `https://byesu.com/benchmarks/latest.json` (or custom URL) |
-| `--json`, `--csv` | off | Write summaries, baseline comparisons, and per-request cadence metrics to a file |
+| `--api-key` | `$LLM_API_KEY` | Never logged or persisted in `--json` / `--csv` reports |
+| `-n`, `--requests` | `20` | Measured streaming requests per model (`0` allowed when running verification probes only) |
+| `-c`, `--concurrency` | `1` | Parallel worker threads |
+| `--warmup` | `1` | Unmeasured warmup requests before timing begins |
+| `--max-tokens` | `512` | Output token cap (`max_completion_tokens`, `max_output_tokens`, or `max_tokens`) |
+| `--timeout` | `120` | Per-request socket read timeout in seconds |
+| `--count-reasoning` | off | Stop the TTFT clock on the first streamed reasoning/thinking delta |
+| `--detect-fake-stream` | off | Measure SSE inter-chunk gap `p50`, `<5ms` burst ratio, and `genuine_sse` vs `suspect_buffered` verdict |
+| `--verify-cache` | off | Run 2-turn `~2,400`-token nonced prefix probe for `cache_read_input_tokens` / `cached_tokens` & TTFT speedup |
+| `--verify-signature` | off | Run 2-turn Anthropic `/v1/messages` extended-thinking `signature` 1-byte tamper rejection probe |
+| `--verify-schema` | off | Validate nested `strict: true` JSON Schema (`additionalProperties: false` + nullable union) enforcement |
+| `--full-audit` | off | Run streaming TTFT + `--detect-fake-stream` + `--verify-cache` + `--verify-schema` (+ `--verify-signature` on `anthropic`) and print the 5-Probe Scorecard |
+| `--markdown` | off | Render copy-pasteable GitHub-Flavored Markdown tables ready for `$GITHUB_STEP_SUMMARY` |
+| `--compare-baseline [URL]` | off | Diff `ttft p50`, `ttft p95`, and `tok/s` against `https://byesu.com/benchmarks/latest.json` (or local/custom JSON) |
+| `--json`, `--csv` | off | Export full summaries, probe verdicts, baseline deltas, and per-request rows |
 
-The exit code is 0 only when every request succeeded, so the script can gate a deploy or run from cron.
-
-## What the numbers mean
-
-- **ttft**: seconds from sending the request to the first streamed content token. For reasoning models this includes thinking time, because that is what the user waits for. Pass `--count-reasoning` to stop the clock at the first reasoning token instead.
-- **total**: seconds from sending the request to the end of the stream.
-- **tok/s**: output tokens divided by generation time. Token counts come from the `usage` block when the server sends one. When it does not, tokens are estimated as characters / 4 and the column is prefixed with `~`. For reasoning models the count and the clock are matched: on OpenAI Chat Completions and `/v1/responses`, reasoning tokens are subtracted when the server reports them; on the Anthropic format, where hidden thinking is included in `output_tokens`, the clock starts at `message_start`. If an OpenAI-style server hides reasoning and does not report it separately, tok/s will read too high.
-- **tok/s basis**: because of this, tok/s does not always measure the same thing. Each result in `--json` / `--csv` has a `tps_basis` field, and the table shows it per model:
-  - `visible`: visible tokens over the visible stream (reported reasoning tokens subtracted)
-  - `all_output`: all output tokens, thinking included, over the time from generation start (Anthropic format, or streamed reasoning)
-  - `no_reasoning_info`: the server sent no reasoning signal. Right for non-reasoning models; too high if the server hides reasoning without reporting it
-  - `estimated`: tokens estimated from characters
-
-  Only compare tok/s between rows with the same basis. A value such as `no_reasoning_info+visible` means the runs for that model did not all use the same basis.
-- **stream cadence (`--detect-fake-stream`)**: given content-bearing SSE chunk arrival timestamps `t_0 .. t_{k-1}` (when `k >= 4`), inter-chunk gaps `g_i = (t_i - t_{i-1}) * 1000` ms are measured alongside `burst_ratio` (fraction of gaps `< 5.0` ms):
-  - `genuine_sse`: progressive token delivery across distinct network arrival windows (`k >= 2`)
-  - `suspect_buffered`: `k >= 6`, `ttft >= 0.8s`, total delivery window `(t_{k-1} - t_0) < 80ms`, and `burst_ratio >= 0.8` — characteristic of a non-streaming translation proxy buffering the full response and replaying synthetic SSE lines at completion
-  - `single_chunk`: entire output arrived in a single content event (`k == 1`)
-- **success**: HTTP 2xx, at least one content token, and a proper end of stream. A stream that is cut off without `[DONE]`, `response.completed`, or `message_stop`, or that carries an error event, counts as a failure even though the status was 200.
-
-## Reading the results honestly
-
-- Twenty requests give you a usable p50 and a rough p95. For a p95 you would act on, run a few hundred.
-- Results depend on the prompt, `max_tokens`, time of day and your network. Compare models with the same prompt, in the same run.
-- With `-c` above 1 you are also measuring rate limits and queueing. That is useful, but it is a different number.
-- Every request is billed by your provider. The default run is small on purpose.
-
-## Tests
+### Running the Offline & Loopback Unit Test Suite
 
 ```bash
 python3 -m unittest discover -s tests -v
 ```
 
-The tests start a local mock server covering `/v1/chat/completions`, `/v1/responses`, `/v1/messages`, fake-stream burst detection, and `/benchmarks/latest.json` baseline deltas. They need no network and no API key.
+All 29 unit tests execute against mocked requesters and an in-process loopback HTTP/SSE server — zero external network calls or API keys required.
 
-## Methodology, Gateway Protocol Overhead & Verification Tools
+---
 
-I work on [byesu](https://byesu.com), an OpenAI-compatible (`/v1`, `/v1/responses`) and Anthropic-native (`/v1/messages`) LLM API gateway, and wrote `llm-latency` to measure end-to-end streaming latency from the caller's own network rather than synthetic status-page pings.
+## Open-Source Ecosystem & CC BY 4.0 Datasets
 
-### 1. Why `TTFT p95` and Tail Ratio (`p95/p50`) Matter More Than Medians
+*(Author disclosure: I work on [byesu](https://byesu.com), a dual-protocol OpenAI `/v1/responses` + Anthropic `/v1/messages` LLM API gateway; `llm-latency` is MIT-licensed and vendor-neutral across any compatible endpoint.)*
 
-In our [December 2026 46-Model Production Latency & Tail-Convergence Report](https://docs.byesu.com/en/articles/llm-api-latency-uptime-december-2026) (`2026-11-23` production window), median TTFT (`p50`) routinely hid severe reasoning and queue tails that break hardcoded `30s` HTTP read timeouts:
+| Resource / Tool | Scope & License | Direct URL |
+| --- | --- | --- |
+| **Static Engineering & Telemetry Hub (`amdmsz.github.io`)** | 9 zero-framework static HTML5 engineering specs, calculators & datasets | [amdmsz.github.io](https://amdmsz.github.io/) |
+| **5-Probe Gateway Verification Protocol Spec** | Wire-level invariants for `thinking.signature`, fake-stream SSE, `0.1x` cache & `count_tokens` | [amdmsz.github.io/llm-gateway-verification/](https://amdmsz.github.io/llm-gateway-verification/) |
+| **55-Model Real-Traffic Latency Snapshot** | Static HTML5 `TTFT p50/p95`, tail ratio & `tok/s` reference table (`CC BY 4.0`) | [amdmsz.github.io/benchmarks-46-models/](https://amdmsz.github.io/benchmarks-46-models/) |
+| **Strict JSON Schema Converter & `400` Fixer** | Interactive offline AST patcher for `additionalProperties: false` & nullable unions | [amdmsz.github.io/strict-json-schema-converter/](https://amdmsz.github.io/strict-json-schema-converter/) |
+| **Dec 2026–2027 Deprecation & Reroute Hub** | Dec 11 `gpt-5`/`o3` `404` & Dec 15 `gemini-4-argon -> carbon` migration guides | [amdmsz.github.io/llm-deprecations-2026/](https://amdmsz.github.io/llm-deprecations-2026/) · [Gemini 4 Reroute](https://amdmsz.github.io/gemini-4-argon-carbon-december-15-reroute/) |
+| **Claude Code Dual-Protocol & OpenRouter Matrix** | `ANTHROPIC_BASE_URL`, Batch `0.5x` vs Cache `0.1x` ROI & 7-gateway architecture matrix | [Claude Code Dual-Protocol](https://amdmsz.github.io/claude-code-dual-protocol/) · [OpenRouter Alternatives](https://amdmsz.github.io/openrouter-alternatives-prompt-caching/) |
+| **`amdmsz/byesu-mcp` (`v0.6.1`, Official MCP Registry)** | 15 read-only MCP tools, GitHub Action (`uses: amdmsz/byesu-mcp@v0.6.1`) & Agent Skill (`MIT`) | [github.com/amdmsz/byesu-mcp](https://github.com/amdmsz/byesu-mcp) |
+| **`amdmsz/ai-api-china-guide`** | Dual-protocol gateway architecture, `0.1x` caching & USDT/Alipay no-foreign-card guide (`CC0-1.0`) | [github.com/amdmsz/ai-api-china-guide](https://github.com/amdmsz/ai-api-china-guide) |
+| **Live Weekly Telemetry Feed (JSON & CSV)** | Machine-readable weekly `TTFT p50/p95`, uptime & `tok/s` dataset (`CC BY 4.0`) | [byesu.com/benchmarks](https://byesu.com/benchmarks) · [`latest.json`](https://byesu.com/benchmarks/latest.json) |
+| **Browser 5-Probe API Gateway Verifier** | Client-side zero-key Python 3 / `curl` probe generator | [docs.byesu.com/en/tools/api-verifier](https://docs.byesu.com/en/tools/api-verifier) |
 
-| Model | Success Rate | TTFT `p50` | TTFT `p95` | Tail Ratio (`p95/p50`) | Output `tok/s` |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `claude-sonnet-5-5` | 99.97% | 1.90s | 4.97s | **2.6x** | 132.4 |
-| `claude-opus-5-5` | 99.99% | 1.93s | 5.32s | **2.8x** | 139.9 |
-| `gpt-6.1-sol` | 99.73% | 3.58s | 14.21s | **4.0x** | 54.6 |
-| `deepseek-v4-pro` | 99.90% | 3.16s | 14.50s | **4.6x** | 86.6 |
-| `gpt-6.2-sol` | 97.64% | 6.32s | 34.56s | **5.5x** | 46.6 |
-| `gemini-4-argon` | 87.61% | 11.06s | 86.59s | **7.8x** | 74.4 |
-| `grok-4.7` | 95.08% | 3.18s | 113.29s | **35.6x** | 54.0 |
-
-### 2. Gateway Protocol Overhead & 5-Probe Fidelity Auditing
-
-Native pass-through gateways forward upstream SSE frames (`POST /v1/messages` and `POST /v1/responses`) incrementally across distinct arrival windows while preserving cryptographic `thinking.signature` blocks, `strict: true` tool-call schemas, and `cache_read_input_tokens` / `cached_tokens` counters. Buffered translation proxies often hold the response until completion (`ttft ≈ total`, caught by `--detect-fake-stream`) or strip cache breakpoints.
-
-Companion zero-key browser & zero-install CLI verification tools:
-
-- **[Browser 5-Probe API Gateway Verifier](https://docs.byesu.com/en/tools/api-verifier)** — generates local Python 3 or `curl` probe suites testing SSE TTFT chunk cadence, `thinking.signature`, `strict: true` JSON schemas, and `>=2,048`-token `cache_read_input_tokens` (your API key never leaves your shell).
-- **[Prompt Cache Hit-Rate & Cost-Leak Analyzer](https://docs.byesu.com/en/tools/prompt-cache-analyzer)** — parses Claude `/v1/messages`, OpenAI, and DeepSeek `usage` logs locally in browser to diagnose `5m` TTL thrashing, stripped `cache_control` breakpoints, and missed `0.1x` cached reads.
-- **5-Step Dual-Protocol & Group Terminal Doctor** — checks `/api/status`, `/v1/models` group coverage, `/v1/chat/completions`, `/v1/responses`, and `/v1/messages` with TTFT timings:
-  ```bash
-  curl -fsSL https://docs.byesu.com/setup/test.sh | bash -s -- sk-YOUR_TOKEN
-  ```
-- **1-Line Coding Agent Environment Doctor** — inspects `.env`, `~/.claude/settings.json`, `~/.codex/config.toml`, proxy hijacks, and dual auth conflicts locally (masking `sk-***` tokens):
-  ```bash
-  curl -fsSL https://docs.byesu.com/setup/doctor-env.py | python3
-  ```
-- **1-Line Repo Model Deprecation & Parameter-Trap Scanner** — stdlib-only Python 3.8+ audit across `.env*`, code, and YAML/JSON configs (pass `--strict` in GitHub Actions CI to fail builds on hard `404` shutdowns or silent reroutes):
-  ```bash
-  curl -fsSL https://docs.byesu.com/setup/check-deprecations.py | python3 - .
-  ```
-
-### 3. Live Machine-Readable Feeds (CC BY 4.0) & Official MCP Server
-
-- **Weekly production telemetry feeds (CC BY 4.0)**:
-  - Latest JSON snapshot: <https://byesu.com/benchmarks/latest.json> (interactive view: [byesu.com/benchmarks](https://byesu.com/benchmarks))
-  - Historical CSV series: <https://byesu.com/benchmarks/llm-api-latency.csv>
-  - Verified 2026–2027 model shutdown & silent-reroute feed: <https://docs.byesu.com/data/deprecations-2026.json>
-- **Official MCP Registry server — `io.github.amdmsz/byesu-mcp` (`v0.5.0`)**: Zero-dependency Python stdlib Triple-Threat package ([amdmsz/byesu-mcp](https://github.com/amdmsz/byesu-mcp)) exposing **14 read-only MCP tools** (including `diagnose_agent_env`), **3 MCP Resources** (`byesu://gateway/endpoints`, `byesu://deprecations/2026`, `byesu://benchmarks/latest`), **3 MCP Prompts**, a **Composite GitHub Action** (`uses: amdmsz/byesu-mcp@v0.5.0`), and an **Installable Coding Agent Skill** (`npx skills add amdmsz/byesu-mcp`):
-  ```bash
-  claude mcp add byesu-docs -- uvx --from git+https://github.com/amdmsz/byesu-mcp byesu-mcp
-  npx skills add amdmsz/byesu-mcp
-  ```
-- **Gateway architecture matrix & client setup guide**: [amdmsz/ai-api-china-guide](https://github.com/amdmsz/ai-api-china-guide) · [docs.byesu.com](https://docs.byesu.com/en/) · [Nov 2026 TTFT p50 vs p95 review](https://docs.byesu.com/en/articles/llm-api-benchmarks-review-2026-11).
-
-MIT licensed.
+MIT License.
