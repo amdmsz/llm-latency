@@ -1,0 +1,103 @@
+name: Build & Publish to PyPI
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Test, Build Wheel/Sdist & Twine Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run full unit test suite
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Install build & twine
+        run: python -m pip install --upgrade pip build twine
+
+      - name: Build sdist and wheel
+        run: python -m build
+
+      - name: Validate package metadata with twine check
+        run: twine check dist/*
+
+      - name: Smoke-test wheel console entrypoint
+        run: |
+          python -m venv /tmp/verify-venv
+          /tmp/verify-venv/bin/pip install dist/*.whl
+          /tmp/verify-venv/bin/llm-latency --version
+
+      - name: Upload built dist artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: pypi-dist
+          path: dist/
+
+  publish:
+    name: Publish to PyPI (OIDC Trusted Publisher / Token)
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/llm-latency
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Download built dist artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: pypi-dist
+          path: dist/
+
+      - name: Check PYPI_API_TOKEN secret availability
+        id: auth_mode
+        env:
+          HAS_TOKEN: ${{ secrets.PYPI_API_TOKEN != '' }}
+        run: echo "has_token=${HAS_TOKEN}" >> "$GITHUB_OUTPUT"
+
+      - name: Publish to PyPI via PYPI_API_TOKEN
+        if: steps.auth_mode.outputs.has_token == 'true'
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          password: ${{ secrets.PYPI_API_TOKEN }}
+          skip-existing: true
+
+      - name: Publish to PyPI via OIDC Trusted Publisher
+        id: oidc_publish
+        if: steps.auth_mode.outputs.has_token != 'true'
+        continue-on-error: ${{ vars.PYPI_TRUSTED_PUBLISHER != 'true' }}
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          skip-existing: true
+
+      - name: Output PyPI Trusted Publisher linking guide if pending setup
+        if: steps.auth_mode.outputs.has_token != 'true' && steps.oidc_publish.outcome == 'failure'
+        run: |
+          echo "::notice title=PyPI Trusted Publisher Pending::Wheel and sdist passed 25/25 unit tests and twine check. Link OIDC Trusted Publisher on pypi.org (or set PYPI_API_TOKEN) to activate live uploads."
+          cat <<'EOF' >> "$GITHUB_STEP_SUMMARY"
+          ### PyPI Trusted Publisher Not Yet Linked on `pypi.org`
+
+          `dist/*.whl` and `dist/*.tar.gz` built cleanly and passed `twine check` + 25/25 unit tests.
+          To enable automatic passwordless OIDC publishing on the next run or release:
+
+          1. Open <https://pypi.org/manage/account/publishing/> (under **Add a new pending publisher**):
+             - **PyPI Project Name**: `llm-latency`
+             - **Owner**: `amdmsz`
+             - **Repository name**: `llm-latency`
+             - **Workflow name**: `publish-pypi.yml`
+             - **Environment name**: `pypi`
+          2. Re-run this workflow via **Actions -> Build & Publish to PyPI -> Run workflow** (or optionally set repository variable `PYPI_TRUSTED_PUBLISHER=true` to enforce hard failure on OIDC errors, or set secret `PYPI_API_TOKEN`).
+          EOF

@@ -1,13 +1,13 @@
 [build-system]
-requires = ["setuptools>=61.0"]
+requires = ["setuptools>=77.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "llm-latency"
-version = "0.4.0"
+version = "0.4.1"
 description = "Zero-dependency CLI to measure streaming LLM API TTFT p50/p95, total latency, tok/s, SSE fake-stream proxy cadence, stateful prompt-cache verification (--verify-cache), GFM Markdown benchmark tables (--markdown), and production baseline deltas across OpenAI Chat/Responses and Anthropic Messages endpoints."
 readme = "README.md"
-license = {text = "MIT"}
+license = "MIT"
 requires-python = ">=3.9"
 authors = [{name = "amdmsz"}]
 keywords = ["llm", "latency", "ttft", "benchmark", "openai", "responses-api", "anthropic", "streaming", "sse"]

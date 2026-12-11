@@ -40,7 +40,7 @@ from dataclasses import asdict, dataclass
 from typing import Optional
 from urllib.parse import urlparse
 
-__version__ = "0.4.0"
+__version__ = "0.4.1"
 DEFAULT_PROMPT = "Write a 200-word explanation of how a hash table handles collisions."
 DEFAULT_BASELINE_URL = "https://byesu.com/benchmarks/latest.json"
 

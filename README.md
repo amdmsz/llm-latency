@@ -1,4 +1,4 @@
-# llm-latency (`v0.4.0`)
+# llm-latency (`v0.4.1`)
 
 Measure time to first token, total latency, output speed, SSE inter-chunk cadence (fake-stream proxy detection), stateful prompt-cache counters (`--verify-cache`), copy-pasteable GitHub-Flavored Markdown tables (`--markdown`), and production baseline deltas of any OpenAI Chat Completions (`/v1/chat/completions`), OpenAI Responses (`/v1/responses`), or Anthropic-native (`/v1/messages`) streaming endpoint — from where your code actually runs.
 
@@ -24,9 +24,10 @@ gpt-6.2-sol  20   99.5%   0.612 s   1.904 s    4.310 s    6.722 s       58.3    
 
 (The numbers above are illustrative, not a measurement.)
 
-## What's New in `v0.4.0`
+## What's New in `v0.4.1` & `v0.4.0`
 
-- **Stateful Prompt Cache Verification (`--verify-cache`)**: Executes a 2-turn probe with a deterministic `~2,400`-token synthetic technical specification prefix and a unique per-run nonce (so prior runs never taint Turn 1), attaches `cache_control: {"type": "ephemeral"}` on Anthropic `/v1/messages` (or tests automatic prefix caching on OpenAI `/v1/chat/completions` & `/v1/responses`), extracts `cache_creation_input_tokens` / `cache_read_input_tokens` or `cached_tokens`, and reports `cache_verdict` (`verified_stateful_cache` vs `no_cache_counter`), `cached_tokens`, `turn1_ttft_s`, `turn2_ttft_s`, and `ttft_speedup_x`.
+- **PEP 639 Wheel/Sdist Packaging & PyPI OIDC Trusted Publisher CI (`v0.4.1`)**: Automated GitHub Actions release pipeline (`.github/workflows/publish-pypi.yml`) gating wheel and sdist builds on the 25-test offline + loopback SSE test suite and `twine check`, ready for passwordless PyPI OIDC Trusted Publisher (`uvx` / `pipx`).
+- **Stateful Prompt Cache Verification (`--verify-cache`, `v0.4.0`)**: Executes a 2-turn probe with a deterministic `~2,400`-token synthetic technical specification prefix and a unique per-run nonce (so prior runs never taint Turn 1), attaches `cache_control: {"type": "ephemeral"}` on Anthropic `/v1/messages` (or tests automatic prefix caching on OpenAI `/v1/chat/completions` & `/v1/responses`), extracts `cache_creation_input_tokens` / `cache_read_input_tokens` or `cached_tokens`, and reports `cache_verdict` (`verified_stateful_cache` vs `no_cache_counter`), `cached_tokens`, `turn1_ttft_s`, `turn2_ttft_s`, and `ttft_speedup_x`.
 - **Copy-Pasteable GitHub-Flavored Markdown Output (`--markdown`)**: Renders a clean GFM benchmark table (`Model`, `Success`, `TTFT p50`, `TTFT p95`, `tok/s p50`, plus `Gap p50 / Burst<5ms / Stream Verdict` when `--detect-fake-stream` is active) ready for GitHub PRs, issues, and runbooks.
 - **OpenAI `/v1/responses`, Fake-Stream Detection & Baseline Delta (`v0.3.0`)**: Native `--api responses` streaming, `--detect-fake-stream` (`genuine_sse` vs `suspect_buffered`), and `--compare-baseline` against the weekly CC BY 4.0 46-model production snapshot.
 
@@ -149,6 +150,10 @@ Companion zero-key browser & zero-install CLI verification tools:
   ```bash
   curl -fsSL https://docs.byesu.com/setup/test.sh | bash -s -- sk-YOUR_TOKEN
   ```
+- **1-Line Coding Agent Environment Doctor** — inspects `.env`, `~/.claude/settings.json`, `~/.codex/config.toml`, proxy hijacks, and dual auth conflicts locally (masking `sk-***` tokens):
+  ```bash
+  curl -fsSL https://docs.byesu.com/setup/doctor-env.py | python3
+  ```
 - **1-Line Repo Model Deprecation & Parameter-Trap Scanner** — stdlib-only Python 3.8+ audit across `.env*`, code, and YAML/JSON configs (pass `--strict` in GitHub Actions CI to fail builds on hard `404` shutdowns or silent reroutes):
   ```bash
   curl -fsSL https://docs.byesu.com/setup/check-deprecations.py | python3 - .
@@ -160,7 +165,7 @@ Companion zero-key browser & zero-install CLI verification tools:
   - Latest JSON snapshot: <https://byesu.com/benchmarks/latest.json> (interactive view: [byesu.com/benchmarks](https://byesu.com/benchmarks))
   - Historical CSV series: <https://byesu.com/benchmarks/llm-api-latency.csv>
   - Verified 2026–2027 model shutdown & silent-reroute feed: <https://docs.byesu.com/data/deprecations-2026.json>
-- **Official MCP Registry server — `io.github.amdmsz/byesu-mcp` (`v0.4.0`)**: Zero-dependency Python stdlib Triple-Threat package ([amdmsz/byesu-mcp](https://github.com/amdmsz/byesu-mcp)) exposing **13 read-only MCP tools**, **3 MCP Resources** (`byesu://gateway/endpoints`, `byesu://deprecations/2026`, `byesu://benchmarks/latest`), **3 MCP Prompts**, a **Composite GitHub Action** (`uses: amdmsz/byesu-mcp@v0.4.0`), and an **Installable Coding Agent Skill** (`npx skills add amdmsz/byesu-mcp`):
+- **Official MCP Registry server — `io.github.amdmsz/byesu-mcp` (`v0.5.0`)**: Zero-dependency Python stdlib Triple-Threat package ([amdmsz/byesu-mcp](https://github.com/amdmsz/byesu-mcp)) exposing **14 read-only MCP tools** (including `diagnose_agent_env`), **3 MCP Resources** (`byesu://gateway/endpoints`, `byesu://deprecations/2026`, `byesu://benchmarks/latest`), **3 MCP Prompts**, a **Composite GitHub Action** (`uses: amdmsz/byesu-mcp@v0.5.0`), and an **Installable Coding Agent Skill** (`npx skills add amdmsz/byesu-mcp`):
   ```bash
   claude mcp add byesu-docs -- uvx --from git+https://github.com/amdmsz/byesu-mcp byesu-mcp
   npx skills add amdmsz/byesu-mcp

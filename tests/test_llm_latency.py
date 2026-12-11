@@ -199,8 +199,18 @@ class Mock(BaseHTTPRequestHandler):
 class PureOfflineUnitTests(unittest.TestCase):
     """Pure offline unit tests requiring zero loopback sockets."""
 
-    def test_version_is_0_4_0(self):
-        self.assertEqual(L.__version__, "0.4.0")
+    def test_version_is_0_4_1(self):
+        self.assertEqual(L.__version__, "0.4.1")
+        root_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(root_dir, "pyproject.toml"), encoding="utf-8") as fh:
+            pyproject_txt = fh.read()
+        self.assertIn('version = "0.4.1"', pyproject_txt)
+        wf_path = os.path.join(root_dir, ".github", "workflows", "publish-pypi.yml")
+        self.assertTrue(os.path.isfile(wf_path))
+        with open(wf_path, encoding="utf-8") as fh:
+            wf_txt = fh.read()
+        self.assertIn("pypa/gh-action-pypi-publish@release/v1", wf_txt)
+        self.assertIn("twine check dist/*", wf_txt)
 
     def test_format_markdown_table_base_and_fake_stream_columns(self):
         summaries = [
@@ -358,8 +368,8 @@ class LatencyTests(unittest.TestCase):
     def req(self, model, api="openai", base=None, **kw):
         return L.one_request(api, base or self.base + "/v1", model, "hi", 64, "sk-test", 10, kw.get("reasoning", False))
 
-    def test_version_is_0_4_0_loopback(self):
-        self.assertEqual(L.__version__, "0.4.0")
+    def test_version_is_0_4_1_loopback(self):
+        self.assertEqual(L.__version__, "0.4.1")
 
     def test_openai_stream_is_timed(self):
         r = self.req("m")
